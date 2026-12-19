@@ -89,7 +89,15 @@ export function registerMonitorHandlers() {
         throw new Error('业务操作已暂停，请等待维护或完成强制更新');
       }
       try {
-        await credentialManager.saveCredential({ deviceId, ...credential });
+        const { authType, username, password, privateKey, passphrase } = credential;
+        await credentialManager.saveCredential({
+          deviceId,
+          authType,
+          username,
+          password,
+          privateKey,
+          passphrase,
+        });
         await logger.info('凭据管理', `保存设备凭据: ${deviceId}`);
       } catch (error) {
         const errorMessage = getErrorMessage(error, '保存凭据失败');
@@ -103,7 +111,17 @@ export function registerMonitorHandlers() {
 
   ipcMain.handle('credential:get', async (_event, deviceId: string) => {
     try {
-      return await credentialManager.getCredential(deviceId);
+      const c = await credentialManager.getCredential(deviceId);
+      return c
+        ? {
+            deviceId,
+            authType: c.authType,
+            username: c.username,
+            hasPassword: Boolean(c.password),
+            hasPrivateKey: Boolean(c.privateKey),
+            hasPassphrase: Boolean(c.passphrase),
+          }
+        : null;
     } catch (error) {
       await logger.error('凭据管理', '获取失败', {
         error: getErrorMessage(error, '获取凭据失败'),
@@ -155,7 +173,6 @@ export function registerMonitorHandlers() {
     if (!releaseBusinessOperation) throw new Error('业务操作已暂停，请等待维护或完成强制更新');
     try {
       const count = await logger.cleanup(daysToKeep);
-      await logger.info('日志清理', `清理完成，删除了 ${count} 条日志`, { daysToKeep });
       return { success: true, count };
     } catch (error) {
       const errorMessage = getErrorMessage(error, '清理日志失败');

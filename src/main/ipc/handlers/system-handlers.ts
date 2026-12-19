@@ -10,12 +10,14 @@ import fs from 'fs';
 import path from 'path';
 
 import { configService } from '../../services/config-service';
+import { secretStorage } from '../../services/secret-protection';
+import { readDeviceBackup } from '../../services/secret-storage';
 import { customUpdater } from '../../services/custom-updater';
 import { logger } from '../../services/logger';
 import { prisma } from '../../services/prisma-client';
 import { backupService } from '../../services/backup-service';
 import { mandatoryUpdateBusinessGate } from '../../services/mandatory-update-business-gate';
-import { getErrorMessage } from './shared';
+import { getErrorMessage, rememberSelection } from './shared';
 
 type AppSystemConfig = Record<string, unknown> & {
   theme?: string;
@@ -253,6 +255,41 @@ export function registerSystemHandlers(
     return BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false;
   });
 
+  ipcMain.handle('backup:exportDeviceConfig', async (event) => {
+    const release = mandatoryUpdateBusinessGate.tryEnter();
+    if (!release) throw new Error('业务操作暂时停止，请稍后重试');
+    try {
+      const window = BrowserWindow.fromWebContents(event.sender);
+      if (!window) return false;
+      const directory = path.join(app.getPath('userData'), 'device-backups');
+      const source = await dialog.showOpenDialog(window, {
+        title: '选择加密的设备配置备份',
+        defaultPath: directory,
+        filters: [{ name: '设备配置备份', extensions: ['cfg', 'json'] }],
+        properties: ['openFile'],
+      });
+      if (source.canceled || !source.filePaths[0]) return false;
+      const config = await readDeviceBackup(
+        secretStorage,
+        await fs.promises.readFile(source.filePaths[0], 'utf8')
+      );
+      const dest = await dialog.showSaveDialog(window, {
+        title: '导出明文防火墙配置，含敏感信息，请保存在安全位置',
+        defaultPath: 'device-config.cfg',
+        filters: [{ name: '设备配置', extensions: ['cfg'] }],
+      });
+      if (dest.canceled || !dest.filePath) return false;
+      await fs.promises.writeFile(dest.filePath, config, {
+        encoding: 'utf8',
+        flag: 'wx',
+        mode: 0o600,
+      });
+      return true;
+    } finally {
+      release();
+    }
+  });
+
   ipcMain.handle('system:selectFile', async (event, options?: FileSelectOptions) => {
     const window = BrowserWindow.fromWebContents(event.sender);
     if (!window) {
@@ -265,6 +302,8 @@ export function registerSystemHandlers(
       properties: options?.properties || ['openFile'],
     });
 
-    return result.canceled ? null : result.filePaths[0];
+    if (result.canceled || !result.filePaths[0]) return null;
+    rememberSelection(event.sender, result.filePaths[0]);
+    return result.filePaths[0];
   });
 }

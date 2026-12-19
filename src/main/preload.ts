@@ -54,8 +54,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
   device: {
     getAll: () => ipcRenderer.invoke('device:getAll'),
     getById: (id: string) => ipcRenderer.invoke('device:getById', id),
-    create: (device: DevicePayload) => ipcRenderer.invoke('device:create', device),
-    update: (id: string, device: DevicePayload) => ipcRenderer.invoke('device:update', id, device),
+    create: (device: DevicePayload, credential?: CredentialPayload) =>
+      ipcRenderer.invoke('device:create', device, credential),
+    update: (id: string, device: DevicePayload, credential?: CredentialPayload) =>
+      ipcRenderer.invoke('device:update', id, device, credential),
     delete: (id: string) => ipcRenderer.invoke('device:delete', id),
     testConnection: (id: string) => ipcRenderer.invoke('device:testConnection', id),
     testDirectConnection: (config: DevicePayload) =>
@@ -159,6 +161,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // 备份服务
   backup: {
+    exportDeviceConfig: () => ipcRenderer.invoke('backup:exportDeviceConfig'),
     create: (description?: string) => ipcRenderer.invoke('backup:create', description),
     restore: (filePath: string) => ipcRenderer.invoke('backup:restore', filePath),
     list: () => ipcRenderer.invoke('backup:list'),

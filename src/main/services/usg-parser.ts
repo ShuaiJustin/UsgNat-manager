@@ -91,6 +91,62 @@ const hasSameNatEndpoint = (left: ParsedNatRule, right: ParsedNatRule): boolean 
   left.insideIp === right.insideIp &&
   left.insidePort === right.insidePort;
 
+export const splitSaveCommands = (commands: string[]): string[] =>
+  commands.length >= 2 && commands.at(-2) === 'save' && commands.at(-1) === 'y'
+    ? commands.slice(0, -2)
+    : commands;
+
+const ruleFingerprint = (rule: ParsedNatRule) =>
+  JSON.stringify([
+    hasDeviceRuleName(rule) ? rule.ruleName : '',
+    rule.protocol.toUpperCase(),
+    rule.globalIp,
+    rule.globalPort,
+    rule.insideIp,
+    rule.insidePort,
+    Boolean(rule.noReverse),
+    Boolean(rule.unrRoute),
+  ]);
+
+const fingerprints = (rules: ParsedNatRule[]) =>
+  new Set(rules.filter((rule) => rule.enabled).map(ruleFingerprint));
+
+// The only admissible intermediate states are our own deletes and adds. An untouched
+// rule disappearing, or any third version appearing, requires human reconciliation.
+export function getRollbackScope(
+  before: ParsedNatRule[],
+  expected: ParsedNatRule[],
+  actual: ParsedNatRule[]
+) {
+  const original = fingerprints(before);
+  const target = fingerprints(resolveDeviceRuleSyntax(before, expected));
+  const observed = fingerprints(actual);
+  for (const key of observed) {
+    if (!original.has(key) && !target.has(key)) return null;
+  }
+  for (const key of original) {
+    if (target.has(key) && !observed.has(key)) return null;
+  }
+  return {
+    remove: actual.filter((rule) => !original.has(ruleFingerprint(rule))),
+    restore: before.filter((rule) => !observed.has(ruleFingerprint(rule))),
+  };
+}
+
+export function equalDeviceRules(left: ParsedNatRule[], right: ParsedNatRule[]) {
+  const canonical = (rules: ParsedNatRule[]) =>
+    JSON.stringify(
+      rules
+        .filter((rule) => rule.enabled)
+        .map(ruleFingerprint)
+        .sort()
+    );
+  return (
+    canonical(resolveDeviceRuleSyntax(right, left)) ===
+    canonical(resolveDeviceRuleSyntax(left, right))
+  );
+}
+
 export const findMatchingDeviceRule = (
   deviceRules: ParsedNatRule[],
   rule: ParsedNatRule
@@ -299,20 +355,12 @@ export class USGParser {
       if (!rule.enabled) continue;
       const deviceRule = findMatchingDeviceRule(deviceRules, rule);
 
-      if (deviceRule && !replaced.has(deviceRule)) {
-        replaced.add(deviceRule);
-        deletes.push(this.generateDeleteNatServerCommand(deviceRule));
-      }
-
-      // Only the IP changes; options follow the device so a stale local copy cannot strip
-      // no-reverse or unr-route from a live rule.
-      const updated = {
-        ...rule,
-        globalIp: newGlobalIp,
-        addSyntax: deviceRule?.addSyntax || rule.addSyntax,
-        noReverse: deviceRule ? Boolean(deviceRule.noReverse) : rule.noReverse,
-        unrRoute: deviceRule ? Boolean(deviceRule.unrRoute) : rule.unrRoute,
-      };
+      if (!deviceRule)
+        throw new Error('设备上未找到匹配规则，请先核对并单独同步：' + rule.ruleName);
+      if (deviceRule.globalIp === newGlobalIp || replaced.has(deviceRule)) continue;
+      replaced.add(deviceRule);
+      deletes.push(this.generateDeleteNatServerCommand(deviceRule));
+      const updated = { ...deviceRule, globalIp: newGlobalIp };
       target.push(updated);
       adds.push(this.generateNatServerCommand(updated));
     }

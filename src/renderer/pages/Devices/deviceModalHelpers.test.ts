@@ -5,21 +5,19 @@ import {
   buildCredentialPayload,
   getDeviceAccessValidationError,
   getFieldsToValidate,
-  shouldSaveCredential,
 } from './deviceModalHelpers.ts';
 
 test('private key passphrase survives save and preserves existing value unless explicitly cleared', () => {
   const stored = {
     authType: 'PrivateKey',
     username: 'admin',
-    privateKey: 'key',
-    passphrase: 'old-secret',
+    hasPrivateKey: true,
   };
   assert.equal(
     buildCredentialPayload({ authType: 'PrivateKey', passphrase: 'new-secret' }, stored).passphrase,
     'new-secret'
   );
-  assert.equal(buildCredentialPayload({ authType: 'PrivateKey' }, stored).passphrase, 'old-secret');
+  assert.equal(buildCredentialPayload({ authType: 'PrivateKey' }, stored).passphrase, undefined);
   assert.equal(
     buildCredentialPayload({ authType: 'PrivateKey', passphrase: '' }, stored).passphrase,
     ''
@@ -42,8 +40,7 @@ test('builds credential payload by preferring form values over stored credential
     {
       authType: 'Password',
       username: 'old-admin',
-      password: 'old-secret',
-      privateKey: 'stored-key',
+      hasPassword: true,
     }
   );
 
@@ -51,8 +48,6 @@ test('builds credential payload by preferring form values over stored credential
     authType: 'Password',
     username: 'new-admin',
     password: 'new-secret',
-    privateKeyPath: undefined,
-    privateKey: 'stored-key',
   });
 });
 
@@ -76,30 +71,22 @@ test('requires private key path when no stored private key exists', () => {
   assert.deepEqual(fields, ['host', 'port', 'username', 'privateKeyPath']);
 });
 
-test('saves credentials only when a complete supported credential payload exists', () => {
-  assert.equal(
-    shouldSaveCredential('device-1', {
-      authType: 'Password',
-      username: 'admin',
-      password: 'secret',
-    }),
-    true
-  );
-
-  assert.equal(
-    shouldSaveCredential('device-1', {
-      authType: 'PrivateKey',
-      username: 'admin',
-      privateKeyPath: 'C:/id_rsa',
-    }),
-    true
-  );
-
-  assert.equal(
-    shouldSaveCredential('device-1', {
-      authType: 'Password',
-      username: 'admin',
-    }),
-    false
-  );
+test('credential drafts only carry fields of the selected method', () => {
+  const input = {
+    username: 'u',
+    password: 'example',
+    privateKeyPath: 'chosen',
+    passphrase: 'example',
+  };
+  assert.deepEqual(buildCredentialPayload({ ...input, authType: 'Password' }, null), {
+    authType: 'Password',
+    username: 'u',
+    password: 'example',
+  });
+  assert.deepEqual(buildCredentialPayload({ ...input, authType: 'PrivateKey' }, null), {
+    authType: 'PrivateKey',
+    username: 'u',
+    privateKeyPath: 'chosen',
+    passphrase: 'example',
+  });
 });

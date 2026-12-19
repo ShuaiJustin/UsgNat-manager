@@ -352,30 +352,20 @@ test('builds automatic batch update commands with matching device rule names', (
   );
 });
 
-test('builds automatic batch update commands when the device currently has no NAT rules', () => {
-  const commands = buildBatchUpdateIPCommands(
-    [
-      {
-        ruleName: 'shcrystal',
-        protocol: 'tcp',
-        globalIp: '116.232.123.242',
-        globalPort: '10443',
-        insideIp: '172.16.51.10',
-        insidePort: '443',
-        enabled: true,
-        noReverse: true,
-      },
-    ],
-    '116.232.123.187',
-    '',
-    usgParser
+test('automation refuses to create missing mappings during an IP change', () => {
+  const rule = {
+    ruleName: 'web',
+    protocol: 'TCP',
+    globalIp: '1.1.1.1',
+    globalPort: '80',
+    insideIp: '192.168.1.1',
+    insidePort: '80',
+    enabled: true,
+  };
+  assert.throws(
+    () => buildBatchUpdateIPCommands([rule], '2.2.2.2', '', usgParser),
+    /未找到匹配规则/
   );
-
-  assert.deepEqual(commands.slice(0, 2), [
-    'system-view',
-    'nat server shcrystal protocol tcp global 116.232.123.187 10443 inside 172.16.51.10 443 no-reverse',
-  ]);
-  assert.equal(commands.includes('undo nat server name shcrystal'), false);
 });
 
 test('schedules daily updates whenever scheduled auto update is enabled', () => {
@@ -460,62 +450,32 @@ test('clears pending scheduled IP only when scheduled updates are no longer vali
   );
 });
 
-test('builds rollback commands without deleting unrelated device NAT rules', () => {
-  const commands = buildScopedRollbackCommands(
-    [
-      {
-        id: 'rule-1',
-        ruleName: 'managed-web',
-        protocol: 'tcp',
-        globalIp: '1.1.1.1',
-        globalPort: '80',
-        insideIp: '192.168.1.10',
-        insidePort: '80',
-        enabled: true,
-        noReverse: false,
-      },
-    ],
-    [
-      'nat server name managed-web protocol tcp global 2.2.2.2 80 inside 192.168.1.10 80',
-      'nat server name unrelated protocol tcp global 9.9.9.9 443 inside 192.168.1.20 443',
-    ].join('\n'),
-    usgParser
-  );
-
-  assert.deepEqual(commands, [
-    'system-view',
-    'undo nat server name managed-web',
-    'nat server name managed-web protocol tcp global 1.1.1.1 80 inside 192.168.1.10 80',
-    'quit',
-    'save',
-    'y',
-  ]);
-});
-
-test('rollback commands preserve direct-name syntax from current USG6330 rules', () => {
-  const commands = buildScopedRollbackCommands(
-    [
-      {
-        id: 'rule-1',
-        ruleName: 'managed-web',
-        protocol: 'tcp',
-        globalIp: '1.1.1.1',
-        globalPort: '80',
-        insideIp: '192.168.1.10',
-        insidePort: '80',
-        enabled: true,
-        noReverse: true,
-      },
-    ],
-    'nat server managed-web protocol tcp global 2.2.2.2 80 inside 192.168.1.10 80 no-reverse',
-    usgParser
-  );
-
-  assert.deepEqual(commands.slice(0, 3), [
-    'system-view',
-    'undo nat server name managed-web',
-    'nat server managed-web protocol tcp global 1.1.1.1 80 inside 192.168.1.10 80 no-reverse',
-  ]);
+test('rollback only restores changed rules with their observed syntax and without save', () => {
+  for (const name of ['web', 'name web', '']) {
+    const line =
+      'nat server ' +
+      (name ? name + ' ' : '') +
+      'protocol tcp global 1.1.1.1 80 inside 192.168.1.10 80 no-reverse';
+    const [before] = usgParser.parseNatServerSnapshot(line, true);
+    const [current] = usgParser.parseNatServerSnapshot(line.replace('1.1.1.1', '2.2.2.2'), true);
+    const [other] = usgParser.parseNatServerSnapshot(
+      'nat server unrelated protocol tcp global 9.9.9.9 443 inside 192.168.1.20 443',
+      true
+    );
+    const commands = buildScopedRollbackCommands(
+      [before, other],
+      [current, other],
+      [current, other]
+    );
+    assert.deepEqual(commands, [
+      'system-view',
+      usgParser.generateDeleteNatServerCommand(current),
+      line,
+      'quit',
+    ]);
+    assert.throws(() => buildScopedRollbackCommands([before], [current], [current, other]), /并发/);
+    assert.deepEqual(buildScopedRollbackCommands([before], [current], [before]), []);
+  }
 });
 
 test('verifies only updated managed NAT rules and ignores unrelated device rules', () => {
@@ -583,10 +543,15 @@ test('rollback and verification never adopt a different named rule with the same
     noReverse: false,
   };
   const output = 'nat server unrelated protocol tcp global 2.2.2.2 80 inside 192.168.1.10 80';
-  const commands = buildScopedRollbackCommands([old], output, usgParser);
-  assert.equal(
-    commands.some((command) => command.startsWith('undo nat server')),
-    false
+  const original = { ...old, protocol: 'TCP' as const };
+  assert.throws(
+    () =>
+      buildScopedRollbackCommands(
+        [original],
+        [{ ...original, globalIp: '2.2.2.2' }],
+        usgParser.parseNatServerSnapshot(output, true)
+      ),
+    /并发/
   );
   assert.equal(getUpdatedRuleVerificationIssues([old], '2.2.2.2', output, usgParser).length, 1);
 });

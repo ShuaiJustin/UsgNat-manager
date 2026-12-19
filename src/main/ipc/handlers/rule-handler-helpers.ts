@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import {
   hasDeviceRuleName,
+  equalDeviceRules,
+  getRollbackScope,
   resolveDeviceRuleSyntax,
   findMatchingDeviceRule,
   type ParsedNatRule,
@@ -75,25 +77,7 @@ export const replaceDeviceRuleSnapshot = async (
     return saved;
   });
 
-const canonicalRule = (rule: ParsedNatRule) => [
-  isEndpointRule(rule) ? '' : rule.ruleName,
-  rule.protocol.toUpperCase(),
-  rule.globalIp,
-  rule.globalPort,
-  rule.insideIp,
-  rule.insidePort,
-  Boolean(rule.noReverse),
-  Boolean(rule.unrRoute),
-];
-const canonicalRules = (rules: ParsedNatRule[]) =>
-  rules
-    .filter((rule) => rule.enabled)
-    .map(canonicalRule)
-    .map((rule) => JSON.stringify(rule))
-    .sort();
-export const equalDeviceRules = (left: ParsedNatRule[], right: ParsedNatRule[]) =>
-  JSON.stringify(canonicalRules(resolveDeviceRuleSyntax(right, left))) ===
-  JSON.stringify(canonicalRules(resolveDeviceRuleSyntax(left, right)));
+export { equalDeviceRules, splitSaveCommands } from '../../services/usg-parser.ts';
 const describeRule = (rule: ParsedNatRule) =>
   `${rule.ruleName}: ${rule.protocol} ${rule.globalIp}:${rule.globalPort} → ${rule.insideIp}:${rule.insidePort}${rule.noReverse ? ' no-reverse' : ''}${rule.unrRoute ? ' unr-route' : ''}`;
 
@@ -104,21 +88,13 @@ export const getBatchIPTarget = (
 ): ParsedNatRule[] => {
   const result = [...before];
   for (const rule of selected.filter((item) => item.enabled)) {
-    const onDevice = findMatchingDeviceRule(result, rule);
-    const index = onDevice ? result.indexOf(onDevice) : -1;
-    if (index >= 0) result.splice(index, 1);
-    // Mirrors generateBatchUpdateIPCommands: options are kept as the device has them.
-    result.push({
-      ...rule,
-      globalIp: newIP,
-      ...(onDevice
-        ? {
-            addSyntax: onDevice.addSyntax || rule.addSyntax,
-            noReverse: Boolean(onDevice.noReverse),
-            unrRoute: Boolean(onDevice.unrRoute),
-          }
-        : {}),
-    });
+    const onDevice = findMatchingDeviceRule(before, rule);
+    if (!onDevice) throw new Error('设备上未找到匹配规则，请先核对并单独同步：' + rule.ruleName);
+    if (onDevice.globalIp === newIP) continue;
+    const index = result.indexOf(onDevice);
+    if (index < 0) throw new Error('所选规则重复匹配同一设备规则，请重新读取');
+    result.splice(index, 1);
+    result.push({ ...onDevice, globalIp: newIP });
   }
   return result;
 };
@@ -154,12 +130,6 @@ export const getRuleSyncPreview = (
   return { added, deleted, updated, token };
 };
 
-// Generated batches end with `quit, save, y`; the save is split off so it only runs after verification.
-export const splitSaveCommands = (commands: string[]): string[] =>
-  commands.length >= 2 && commands.at(-2) === 'save' && commands.at(-1) === 'y'
-    ? commands.slice(0, -2)
-    : commands;
-
 export type RuleWriteResult = {
   success: boolean;
   // unsaved: running config verified but `save` failed, so a device reboot would revert it.
@@ -177,7 +147,10 @@ export const executeVerifiedRuleWrite = async (
     // Persists running config; only called after read-back matches the target.
     save?: () => Promise<{ success: boolean; error?: string }>;
     // Restores the running config to `before`; nothing was saved, so startup config is untouched.
-    rollback?: (actual: ParsedNatRule[]) => Promise<{ success: boolean; error?: string }>;
+    rollback?: (
+      remove: ParsedNatRule[],
+      restore: ParsedNatRule[]
+    ) => Promise<{ success: boolean; error?: string }>;
   }
 ): Promise<RuleWriteResult> => {
   const backupId = await effects.backup();
@@ -229,7 +202,15 @@ export const executeVerifiedRuleWrite = async (
       message: `设备配置部分变更，请依据备份检查设备。${reason}`,
       backupId,
     };
-  const rollback = await attempt(() => effects.rollback!(actual));
+  const scope = getRollbackScope(before, expected, actual);
+  if (!scope)
+    return {
+      success: false,
+      status: 'partial',
+      backupId,
+      message: '检测到本次操作以外的规则变化，已停止自动回滚，请对照备份核查设备。',
+    };
+  const rollback = await attempt(() => effects.rollback!(scope.remove, scope.restore));
   const rollbackNote = rollback.error ? `；回滚：${rollback.error}` : '';
   try {
     if (equalDeviceRules(await effects.read(), before))

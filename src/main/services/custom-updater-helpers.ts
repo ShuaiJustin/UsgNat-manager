@@ -14,7 +14,7 @@ const SEMANTIC_VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
 const SHA256_PATTERN = /^[a-f\d]{64}$/i;
 
 export const DEFAULT_UPDATE_SERVER_URLS = [
-  'https://github.com/chengchnegcheng/UsgNat-manager/releases/latest/download/latest.json',
+  'https://github.com/ShuaiJustin/UsgNat-manager/releases/latest/download/latest.json',
 ];
 
 export const UPDATE_SIGNING_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----

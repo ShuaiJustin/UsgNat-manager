@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { App as AntdApp, ConfigProvider, theme } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import enUS from 'antd/locale/en_US';
@@ -11,17 +11,19 @@ import ErrorBoundary from './components/ErrorBoundary';
 import MainLayout from './components/Layout/MainLayout';
 import UpdateDialog from './components/UpdateDialog';
 import './i18n';
-import Automation from './pages/Automation';
+
 import Dashboard from './pages/Dashboard';
-import Devices from './pages/Devices';
-import Logs from './pages/Logs';
-import Rules from './pages/Rules';
-import Settings from './pages/Settings';
+
 import { useAppStore } from './stores/app.store';
 import type { LanguageType } from './stores/app.store';
 import { useMonitorStore } from './stores/monitor.store';
 import { startMonitoringService, stopMonitoringService } from './utils/monitorControl';
 
+const Devices = lazy(() => import('./pages/Devices'));
+const Rules = lazy(() => import('./pages/Rules'));
+const Automation = lazy(() => import('./pages/Automation'));
+const Logs = lazy(() => import('./pages/Logs'));
+const Settings = lazy(() => import('./pages/Settings'));
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
@@ -137,23 +139,20 @@ function App() {
           <ErrorBoundary>
             <UpdateDialog />
             <AutomationConfirmDialog />
-            <HashRouter
-              future={{
-                v7_startTransition: true,
-                v7_relativeSplatPath: true,
-              }}
-            >
-              <Routes>
-                <Route path="/" element={<MainLayout />}>
-                  <Route index element={<Navigate to="/dashboard" replace />} />
-                  <Route path="dashboard" element={<Dashboard />} />
-                  <Route path="devices" element={<Devices />} />
-                  <Route path="rules" element={<Rules />} />
-                  <Route path="automation" element={<Automation />} />
-                  <Route path="logs" element={<Logs />} />
-                  <Route path="settings" element={<Settings />} />
-                </Route>
-              </Routes>
+            <HashRouter>
+              <Suspense fallback={<div role="status">正在加载…</div>}>
+                <Routes>
+                  <Route path="/" element={<MainLayout />}>
+                    <Route index element={<Navigate to="/dashboard" replace />} />
+                    <Route path="dashboard" element={<Dashboard />} />
+                    <Route path="devices" element={<Devices />} />
+                    <Route path="rules" element={<Rules />} />
+                    <Route path="automation" element={<Automation />} />
+                    <Route path="logs" element={<Logs />} />
+                    <Route path="settings" element={<Settings />} />
+                  </Route>
+                </Routes>
+              </Suspense>
             </HashRouter>
           </ErrorBoundary>
         </QueryClientProvider>

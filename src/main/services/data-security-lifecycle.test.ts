@@ -9,7 +9,7 @@ import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { PrismaClient } from '@prisma/client';
 import CryptoJS from 'crypto-js';
-import { SecretStorage } from './secret-storage.ts';
+import { SecretStorage, protectDeviceBackup, readDeviceBackup } from './secret-storage.ts';
 import { DATABASE_SETUP_STATEMENTS } from './database-service-helpers.ts';
 import * as backupHelpers from './backup-service-helpers.ts';
 import * as configHelpers from './config-service-helpers.ts';
@@ -111,8 +111,8 @@ test('credential private key, password and passphrase survive encrypted persiste
     const read = await credentials.getCredential('d');
     assert.equal(read?.privateKey, 'PRIVATE KEY MATERIAL');
     assert.equal(read?.passphrase, 'key-secret');
-    assert.equal(read?.password, 'password-secret');
-    await credentials.updatePassword('d', 'new-password');
+    assert.equal(read?.password, undefined);
+    await assert.rejects(credentials.updatePassword('d', 'new-password'), /密码认证/);
     assert.equal((await credentials.getCredential('d'))?.passphrase, 'key-secret');
     await client.credentialRef.update({
       where: { deviceId: 'd' },
@@ -134,6 +134,7 @@ test('backup files encrypt legacy private keys and reject foreign-key fingerprin
         deviceId: 'd',
         authType: 'PrivateKey',
         privateKey: 'LEGACY PRIVATE KEY',
+        certificate: 'LEGACY CERTIFICATE',
         secretRef: await store.protect('private-password'),
       },
     });
@@ -153,6 +154,7 @@ test('backup files encrypt legacy private keys and reject foreign-key fingerprin
     const info = await backups.createBackup();
     const content = await fs.readFile(info.path, 'utf8');
     assert.ok(!content.includes('LEGACY PRIVATE KEY'));
+    assert.ok(!content.includes('LEGACY CERTIFICATE'));
     assert.ok(!content.includes('private-password'));
     assert.ok(!content.includes('misplaced-secret'));
     const payload = JSON.parse(content);
@@ -177,7 +179,7 @@ test('backup files encrypt legacy private keys and reject foreign-key fingerprin
 test('config import keeps masked secrets and applies all imported rows atomically', async () => {
   await withServices(async ({ client, configs, dir }) => {
     await configs.saveConfig('email', {
-      host: 'old',
+      host: 'new',
       auth: { user: 'admin', pass: 'real-email-password' },
     });
     const file = path.join(dir, 'config.json');
@@ -332,6 +334,179 @@ test('malformed automation and enabled SMTP configuration cannot be committed by
       );
       await assert.rejects(configs.importConfig(file));
       assert.deepEqual(await client.config.findMany(), original);
+    }
+  });
+});
+
+test('empty imports and masked passwords crossing SMTP identities fail before any writes', async () => {
+  await withServices(async ({ configs, client, dir }) => {
+    const original = {
+      host: 'smtp.example.invalid',
+      port: 465,
+      secure: true,
+      auth: { user: 'account', pass: 'example' },
+    };
+    await configs.saveConfig('email', original);
+    const file = path.join(dir, 'invalid.json');
+    const saved = await client.config.findMany();
+    const masked = { ...original, auth: { user: 'account', pass: '***masked***' } };
+    for (const obj of [
+      {},
+      { unknown: true },
+      ...[
+        { ...masked, host: 'changed.invalid' },
+        { ...masked, port: 587 },
+        { ...masked, secure: false },
+        { ...masked, auth: { ...masked.auth, user: 'changed' } },
+      ].map((email) => ({ app: { logRetentionDays: 7 }, email })),
+    ]) {
+      await fs.writeFile(file, JSON.stringify({ configs: obj }));
+      await assert.rejects(configs.importConfig(file), /可导入|SMTP/);
+      assert.deepEqual(await client.config.findMany(), saved);
+    }
+  });
+});
+test('restore refuses invalid NAT endpoints and hosts before replacing the original database', async () => {
+  await withServices(async ({ backups, client, dir }) => {
+    await client.device.create({ data: { id: 'd', name: 'original', host: '192.0.2.1' } });
+    await client.natRule.create({
+      data: {
+        deviceId: 'd',
+        ruleName: 'web',
+        protocol: 'TCP',
+        globalIp: '192.0.2.1',
+        insideIp: '192.168.1.1',
+        globalPort: '81',
+        insidePort: '80',
+      },
+    });
+    const valid = await backups.createBackup();
+    const orig = await client.natRule.findMany();
+    for (const change of [
+      { globalIp: '999.0.0.1' },
+      { insideIp: '0.0.0.888' },
+      { insidePort: '70000' },
+      { globalPort: '81-5' },
+      { host: '999.0.0.1' },
+    ]) {
+      const data = JSON.parse(await fs.readFile(valid.path, 'utf8'));
+      data.data.devices[0].name = 'replacement';
+      Object.assign('host' in change ? data.data.devices[0] : data.data.rules[0], change);
+      const file = path.join(dir, 'bad.json');
+      await fs.writeFile(file, JSON.stringify(data));
+      await assert.rejects(backups.restoreBackup(file), /地址|端口/);
+      assert.equal((await client.device.findFirstOrThrow()).name, 'original');
+      assert.deepEqual(await client.natRule.findMany(), orig);
+    }
+  });
+});
+
+test('authentication switch scrubs old key and reuse is limited to the original account', async () => {
+  await withServices(async ({ client, credentials }) => {
+    await client.device.create({ data: { id: 'd', name: 'device', host: '192.0.2.1' } });
+    const old = {
+      deviceId: 'd',
+      authType: 'PrivateKey' as const,
+      username: 'test',
+      privateKey: 'mock-key',
+      passphrase: 'example',
+    };
+    await credentials.saveCredential(old);
+    const same = { authType: 'PrivateKey' as const, username: 'test' };
+    assert.equal((await credentials.resolveInput(same, 'd')).passphrase, 'example');
+    assert.equal((await credentials.resolveInput({ ...same, passphrase: '' }, 'd')).passphrase, '');
+    await assert.rejects(credentials.resolveInput({ ...same, username: 'another' }, 'd'));
+    await assert.rejects(credentials.resolveInput(same));
+    await credentials.saveCredential({ ...old, authType: 'Password', password: 'mock-pw' });
+    const saved = await client.credentialRef.findUniqueOrThrow({ where: { deviceId: 'd' } });
+    assert.equal(saved.privateKey, null);
+    const read = await credentials.getCredential('d');
+    assert.equal(read?.privateKey, undefined);
+    assert.equal(read?.passphrase, undefined);
+    assert.equal(read?.password, 'mock-pw');
+    await assert.rejects(credentials.resolveInput(same, 'd'));
+    await assert.rejects(
+      client.$transaction(async (tx) => {
+        await tx.device.update({ where: { id: 'd' }, data: { name: 'changed' } });
+        await credentials.saveCredential({ ...old, privateKey: undefined }, tx);
+      })
+    );
+    assert.equal((await client.device.findFirstOrThrow()).name, 'device');
+  });
+});
+
+test('device backups round-trip without plaintext and reject other secrets', async () => {
+  await withServices(async ({ store }) => {
+    const config = 'mock firewall settings';
+    const backup = await protectDeviceBackup(store, config);
+    assert.ok(!backup.includes(config));
+    assert.equal(await readDeviceBackup(store, backup), config);
+    const protectedConfig = await store.protect(JSON.stringify({ password: 'mock' }));
+    await assert.rejects(readDeviceBackup(store, JSON.stringify({ version: 1, protectedConfig })));
+    await assert.rejects(protectDeviceBackup(store, '  '));
+  });
+});
+
+test('reset and restore retain pending device saves and reject unsupported authentication before deletion', async () => {
+  await withServices(async ({ client, configs, backups, credentials, dir }) => {
+    await client.device.create({ data: { id: 'd', name: 'original', host: '192.0.2.1' } });
+    await credentials.saveCredential({
+      deviceId: 'd',
+      username: 'unit',
+      authType: 'Password',
+      password: 'synthetic',
+    });
+    const backup = await backups.createBackup();
+    const key = 'nat-save-pending:d';
+    await client.config.create({ data: { key, value: 'true' } });
+    await configs.saveConfig('app', { logRetentionDays: 30 });
+    await configs.resetAllConfigs();
+    assert.deepEqual(
+      (await client.config.findMany()).map((row) => row.key),
+      [key]
+    );
+    const pending = await backups.createBackup();
+    await backups.restoreBackup(backup.path);
+    assert.equal((await client.config.findUniqueOrThrow({ where: { key } })).value, 'true');
+    await backups.restoreBackup(pending.path);
+    assert.equal((await client.config.findUniqueOrThrow({ where: { key } })).value, 'true');
+    const invalid = JSON.parse(await fs.readFile(backup.path, 'utf8'));
+    invalid.data.devices[0].name = 'replacement';
+    const file = path.join(dir, 'unsupported-auth.json');
+    for (const authType of ['Certificate', 'MultiFactor', 'unknown', 'PrivateKey']) {
+      invalid.data.credentials[0].authType = authType;
+      await fs.writeFile(file, JSON.stringify(invalid));
+      await assert.rejects(backups.restoreBackup(file), /认证类型/);
+      assert.equal((await client.device.findFirstOrThrow()).name, 'original');
+    }
+  });
+});
+
+test('restore rejects missing decrypted passwords or empty keys before touching the database', async () => {
+  await withServices(async ({ client, backups, credentials, store, dir }) => {
+    await client.device.create({ data: { id: 'd', name: 'original', host: '192.0.2.1' } });
+    await credentials.saveCredential({
+      deviceId: 'd',
+      username: 'unit',
+      authType: 'Password',
+      password: 'synthetic',
+    });
+    const backup = await backups.createBackup();
+    const orig = await client.credentialRef.findFirstOrThrow();
+    const invalid = JSON.parse(await fs.readFile(backup.path, 'utf8'));
+    invalid.data.devices[0].name = 'replacement';
+    const file = path.join(dir, 'empty-secret.json');
+    for (const secret of [{}, { password: '' }, { passphrase: 'unused' }, { privateKey: '   ' }]) {
+      const record = invalid.data.credentials[0];
+      const isKey = 'privateKey' in secret;
+      record.authType = isKey ? 'PrivateKey' : 'Password';
+      record.secretRef =
+        'credential:v1:' + (await store.protect(JSON.stringify(isKey ? {} : secret)));
+      record.privateKey = isKey ? await store.protect('   ') : null;
+      await fs.writeFile(file, JSON.stringify(invalid));
+      await assert.rejects(backups.restoreBackup(file), /备份凭据/);
+      assert.equal((await client.device.findFirstOrThrow()).name, 'original');
+      assert.deepEqual(await client.credentialRef.findFirstOrThrow(), orig);
     }
   });
 });

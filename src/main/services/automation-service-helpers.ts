@@ -1,5 +1,10 @@
 import { natPortsOverlap, parseNatPort } from './nat-port.ts';
-import type { ParsedNatRule } from './usg-parser';
+import {
+  getRollbackScope,
+  splitSaveCommands,
+  usgParser,
+  type ParsedNatRule,
+} from './usg-parser.ts';
 
 type AutomationRuleLike = {
   id?: string | null;
@@ -314,37 +319,13 @@ export const shouldClearPendingScheduledIP = (
   (nextConfig.autoUpdateEnabled !== true || nextConfig.triggerType !== 'scheduled');
 
 export const buildScopedRollbackCommands = (
-  oldRules: readonly AutomationRuleWithIdLike[],
-  currentDeviceNatConfigOutput: string | null | undefined,
-  commandBuilder: BatchUpdateIPCommandBuilder
+  before: ParsedNatRule[],
+  expected: ParsedNatRule[],
+  actual: ParsedNatRule[]
 ): string[] => {
-  const parsedOldRules = createNatRulePayloads(oldRules);
-  const currentDeviceRules = currentDeviceNatConfigOutput?.trim()
-    ? commandBuilder.parseNatServerList(currentDeviceNatConfigOutput)
-    : [];
-  const commands: string[] = ['system-view'];
-
-  for (const oldRule of parsedOldRules) {
-    const currentRule = currentDeviceRules.find((rule) => hasSameRuleIdentity(rule, oldRule));
-    if (currentRule) {
-      commands.push(commandBuilder.generateDeleteNatServerCommand(currentRule));
-    }
-
-    if (oldRule.enabled) {
-      commands.push(
-        commandBuilder.generateNatServerCommand({
-          ...oldRule,
-          addSyntax: currentRule?.addSyntax || oldRule.addSyntax,
-        })
-      );
-    }
-  }
-
-  commands.push('quit');
-  commands.push('save');
-  commands.push('y');
-
-  return commands;
+  const scope = getRollbackScope(before, expected, actual);
+  if (!scope) throw new Error('检测到并发配置变化，已停止自动回滚，请对照备份核查设备');
+  return splitSaveCommands(usgParser.generateSyncToDeviceCommands(scope.remove, scope.restore));
 };
 
 export const getUpdatedRuleVerificationIssues = (

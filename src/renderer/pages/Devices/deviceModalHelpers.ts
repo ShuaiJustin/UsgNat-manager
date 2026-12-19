@@ -4,9 +4,8 @@ type SupportedAuthType = 'Password' | 'PrivateKey';
 type StoredCredential = {
   authType?: string;
   username?: string;
-  password?: string;
-  privateKey?: string;
-  passphrase?: string;
+  hasPrivateKey?: boolean;
+  hasPassword?: boolean;
 } | null;
 
 type DeviceFormValues = {
@@ -24,7 +23,7 @@ export type CredentialPayload = {
   username?: string;
   password?: string;
   privateKeyPath?: string;
-  privateKey?: string;
+
   passphrase?: string;
 };
 
@@ -47,39 +46,15 @@ export const buildCredentialPayload = (
 ): CredentialPayload => {
   const selectedAuthType = values.authType || 'Password';
 
-  return {
-    authType: selectedAuthType,
-    username: values.username || storedCredential?.username,
-    password:
-      selectedAuthType === 'Password' ? values.password || storedCredential?.password : undefined,
-    privateKeyPath: values.privateKeyPath || undefined,
-    privateKey: values.privateKeyPath ? undefined : storedCredential?.privateKey,
-    ...(selectedAuthType === 'PrivateKey'
-      ? {
-          passphrase:
-            values.passphrase ?? (values.privateKeyPath ? undefined : storedCredential?.passphrase),
-        }
-      : {}),
-  };
-};
-
-export const shouldSaveCredential = (
-  deviceId: string | null | undefined,
-  credentialPayload: CredentialPayload
-): boolean => {
-  if (!deviceId || !credentialPayload.username) {
-    return false;
-  }
-
-  if (credentialPayload.authType === 'Password') {
-    return !!credentialPayload.password;
-  }
-
-  if (credentialPayload.authType === 'PrivateKey') {
-    return !!(credentialPayload.privateKeyPath || credentialPayload.privateKey);
-  }
-
-  return false;
+  const username = values.username || storedCredential?.username;
+  return selectedAuthType === 'Password'
+    ? { authType: selectedAuthType, username, password: values.password || undefined }
+    : {
+        authType: selectedAuthType,
+        username,
+        privateKeyPath: values.privateKeyPath || undefined,
+        passphrase: values.passphrase,
+      };
 };
 
 export const getFieldsToValidate = (
@@ -96,7 +71,7 @@ export const getFieldsToValidate = (
   if (
     authType === 'PrivateKey' &&
     !values.privateKeyPath &&
-    !(storedCredential?.authType === 'PrivateKey' && storedCredential.privateKey)
+    !(storedCredential?.authType === 'PrivateKey' && storedCredential.hasPrivateKey)
   ) {
     fieldsToValidate.push('privateKeyPath');
   }

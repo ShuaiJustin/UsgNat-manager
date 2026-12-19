@@ -1,4 +1,5 @@
 import fs from 'fs/promises';
+import type { Prisma } from '@prisma/client';
 import { prisma } from './prisma-client';
 import { secretStorage } from './secret-protection';
 
@@ -34,54 +35,63 @@ class CredentialManager {
   /**
    * 保存凭据
    */
-  async saveCredential(credential: Credential): Promise<void> {
-    const encryptedPassword =
-      'credential:v1:' +
-      (await secretStorage.protect(
-        JSON.stringify({
-          password: credential.password,
-          passphrase: credential.passphrase,
-        })
-      ));
-
-    // 处理私钥
-    let privateKeyContent: string | undefined;
-    if (credential.privateKeyPath) {
-      privateKeyContent = await fs.readFile(credential.privateKeyPath, 'utf-8');
-    } else if (credential.privateKey) {
-      privateKeyContent = credential.privateKey;
-    }
-    if (privateKeyContent) privateKeyContent = await secretStorage.protect(privateKeyContent);
-
-    // 处理证书
-    let certificateContent: string | undefined;
-    if (credential.certificatePath) {
-      certificateContent = await fs.readFile(credential.certificatePath, 'utf-8');
-    } else if (credential.certificate) {
-      certificateContent = credential.certificate;
-    }
-
-    // 保存到数据库
-    await prisma.credentialRef.upsert({
-      where: { deviceId: credential.deviceId },
-      create: {
-        deviceId: credential.deviceId,
-        authType: credential.authType,
-        username: credential.username,
-        secretRef: encryptedPassword,
-        privateKey: privateKeyContent,
-        certificate: certificateContent,
-        mfaType: credential.mfaType,
-      },
-      update: {
-        authType: credential.authType,
-        username: credential.username,
-        secretRef: encryptedPassword,
-        privateKey: privateKeyContent,
-        certificate: certificateContent,
-        mfaType: credential.mfaType,
-      },
+  async saveCredential(
+    credential: Credential,
+    db: Pick<Prisma.TransactionClient, 'credentialRef'> = prisma
+  ): Promise<void> {
+    const { deviceId, authType, username } = credential;
+    if (authType !== 'Password' && authType !== 'PrivateKey') throw new Error('不支持的认证类型');
+    const password = authType === 'Password' ? credential.password : undefined;
+    const privateKey = authType === 'PrivateKey' ? credential.privateKey : undefined;
+    const passphrase = privateKey ? credential.passphrase : undefined;
+    if (!password && !privateKey) throw new Error('请提供所选认证方式的凭据');
+    const fields = {
+      authType,
+      username,
+      secretRef:
+        'credential:v1:' + (await secretStorage.protect(JSON.stringify({ password, passphrase }))),
+      privateKey: privateKey ? await secretStorage.protect(privateKey) : null,
+      certificate: null,
+      mfaType: null,
+    };
+    await db.credentialRef.upsert({
+      where: { deviceId },
+      create: { deviceId, ...fields },
+      update: fields,
     });
+  }
+
+  // A blank field can only reuse a secret belonging to the same verified target and account.
+  async resolveInput(
+    input: Pick<Credential, 'authType' | 'username' | 'password' | 'privateKey' | 'passphrase'>,
+    deviceId?: string
+  ) {
+    const { authType, username } = input;
+    if (
+      (authType !== 'Password' && authType !== 'PrivateKey') ||
+      typeof username !== 'string' ||
+      !username.trim()
+    )
+      throw new Error('请选择有效认证方式并填写用户名');
+    for (const v of [input.password, input.privateKey, input.passphrase])
+      if (v !== undefined && typeof v !== 'string') throw new Error('凭据格式无效');
+    if (authType === 'Password' && input.password)
+      return { authType, username, password: input.password };
+    if (authType === 'PrivateKey' && input.privateKey)
+      return { authType, username, privateKey: input.privateKey, passphrase: input.passphrase };
+    const stored = deviceId ? await this.getCredential(deviceId) : null;
+    if (stored?.username === username && stored.authType === authType) {
+      if (authType === 'Password' && stored.password)
+        return { authType, username, password: stored.password };
+      if (authType === 'PrivateKey' && stored.privateKey)
+        return {
+          authType,
+          username,
+          privateKey: stored.privateKey,
+          passphrase: input.passphrase ?? stored.passphrase,
+        };
+    }
+    throw new Error('设备地址、账号或认证方式已变化，或凭据未保存，请重新输入密码或选择私钥');
   }
 
   /**
@@ -114,11 +124,12 @@ class CredentialManager {
     ) {
       throw new Error('凭据内容无效，请重新录入');
     }
-    const privateKey = credentialRef.privateKey
-      ? secretStorage.isProtected(credentialRef.privateKey)
-        ? await secretStorage.reveal(credentialRef.privateKey)
-        : credentialRef.privateKey
-      : undefined;
+    const privateKey =
+      credentialRef.authType === 'PrivateKey' && credentialRef.privateKey
+        ? secretStorage.isProtected(credentialRef.privateKey)
+          ? await secretStorage.reveal(credentialRef.privateKey)
+          : credentialRef.privateKey
+        : undefined;
     // Migrate legacy plaintext keys on successful read without losing the authentication payload.
     const migrateKey = privateKey && !secretStorage.isProtected(credentialRef.privateKey!);
     const migrateSecret =
@@ -143,8 +154,8 @@ class CredentialManager {
       deviceId: credentialRef.deviceId,
       authType: credentialRef.authType as AuthType,
       username: credentialRef.username || undefined,
-      password: secrets.password,
-      passphrase: secrets.passphrase,
+      password: credentialRef.authType === 'Password' ? secrets.password : undefined,
+      passphrase: privateKey ? secrets.passphrase : undefined,
       privateKey,
       certificate: credentialRef.certificate || undefined,
       mfaType: credentialRef.mfaType as MfaType,
@@ -175,18 +186,8 @@ class CredentialManager {
    */
   async updatePassword(deviceId: string, newPassword: string): Promise<void> {
     const current = await this.getCredential(deviceId);
-    const encryptedPassword =
-      'credential:v1:' +
-      (await secretStorage.protect(
-        JSON.stringify({
-          password: newPassword,
-          passphrase: current?.passphrase,
-        })
-      ));
-    await prisma.credentialRef.update({
-      where: { deviceId },
-      data: { secretRef: encryptedPassword },
-    });
+    if (current?.authType !== 'Password') throw new Error('当前设备未使用密码认证');
+    await this.saveCredential({ ...current, password: newPassword });
   }
 
   /**

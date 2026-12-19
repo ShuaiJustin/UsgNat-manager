@@ -12,7 +12,7 @@ import {
   Switch,
 } from 'antd';
 import { UploadOutlined } from '@ant-design/icons';
-import { useMutation } from '@tanstack/react-query';
+
 import { useTranslation } from 'react-i18next';
 
 import type { Credential, Device } from '@/types';
@@ -21,7 +21,6 @@ import {
   buildCredentialPayload,
   getDeviceAccessValidationError,
   getFieldsToValidate,
-  shouldSaveCredential,
 } from './deviceModalHelpers';
 
 interface DeviceModalProps {
@@ -40,11 +39,6 @@ type DeviceFormValues = Partial<Device> & {
   privateKeyPath?: string;
   passphrase?: string;
   saveToCredentialManager?: boolean;
-};
-
-type DeviceMutationPayload = {
-  id: string;
-  values: Partial<Device>;
 };
 
 const getErrorMessage = (error: unknown, fallback: string): string =>
@@ -109,8 +103,6 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
       form.setFieldsValue({
         authType: nextAuthType,
         username: credential?.username,
-        password: credential?.password,
-        passphrase: credential?.passphrase,
       });
     };
 
@@ -149,33 +141,10 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
     }
   };
 
-  const createMutation = useMutation({
-    mutationFn: async (values: Partial<Device>) => {
-      const api = window.electronAPI;
-      if (!api?.device?.create) {
-        throw new Error('electronAPI 未就绪，无法创建设备');
-      }
-      return api.device.create(values);
-    },
-    onError: (error: unknown) => {
-      message.error(`创建设备失败: ${getErrorMessage(error, t('common.error'))}`);
-    },
-  });
-
-  const updateMutation = useMutation({
-    mutationFn: async ({ id, values }: DeviceMutationPayload) => {
-      const api = window.electronAPI;
-      if (!api?.device?.update) {
-        throw new Error('electronAPI 未就绪，无法更新设备');
-      }
-      return api.device.update(id, values);
-    },
-    onError: (error: unknown) => {
-      message.error(`更新设备失败: ${getErrorMessage(error, t('common.error'))}`);
-    },
-  });
-
+  const [saving, setSaving] = useState(false);
   const handleSubmit = async () => {
+    if (saving) return;
+    setSaving(true);
     try {
       const values = await form.validateFields();
       const {
@@ -200,19 +169,6 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
         return;
       }
 
-      let savedDeviceId = device?.id;
-      let createdDeviceId: string | null = null;
-      let credentialSaveSuccess = true;
-
-      if (isEdit && device) {
-        await updateMutation.mutateAsync({ id: device.id, values: deviceData });
-        savedDeviceId = device.id;
-      } else {
-        const newDevice = await createMutation.mutateAsync(deviceData);
-        savedDeviceId = newDevice.id;
-        createdDeviceId = newDevice.id;
-      }
-
       const credentialPayload = buildCredentialPayload(
         {
           authType: selectedAuthType,
@@ -224,38 +180,14 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
         storedCredential
       );
 
-      const shouldSaveDeviceCredential = shouldSaveCredential(savedDeviceId, credentialPayload);
-      if (shouldSaveDeviceCredential) {
-        try {
-          const api = window.electronAPI;
-          if (!api?.credential?.save) {
-            throw new Error('credential API 不可用');
-          }
-          await api.credential.save(savedDeviceId, credentialPayload);
-        } catch (error) {
-          credentialSaveSuccess = false;
-          if (createdDeviceId) {
-            try {
-              const api = window.electronAPI;
-              if (api?.device?.delete) {
-                await api.device.delete(createdDeviceId);
-              }
-            } catch (rollbackError) {
-              console.error('回滚新建设备失败:', rollbackError);
-            }
-          }
-
-          message.error(`凭据保存失败: ${getErrorMessage(error, t('common.error'))}`);
-          return;
-        }
-      }
-
+      const api = window.electronAPI;
+      const saved = device
+        ? await api.device.update(device.id, deviceData, credentialPayload)
+        : await api.device.create(deviceData, credentialPayload);
+      const savedDeviceId = saved.id;
       onSuccess();
       onClose();
-
-      if (credentialSaveSuccess) {
-        message.success(isEdit ? '设备更新成功' : '设备添加成功');
-      }
+      message.success(isEdit ? '设备更新成功' : '设备添加成功');
 
       if (savedDeviceId) {
         window.setTimeout(() => {
@@ -278,8 +210,10 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
           })();
         }, 600);
       }
-    } catch {
-      // Form validation already shows inline errors.
+    } catch (error) {
+      if (error instanceof Error) message.error(error.message);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -315,12 +249,7 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
           connectionType: selectedConnectionTypeValue,
           host: values.host || '',
           port: values.port || 22,
-          username: values.username || storedCredential?.username,
-          password: values.password || storedCredential?.password,
-          privateKeyPath: values.privateKeyPath,
-          privateKey: values.privateKeyPath ? undefined : storedCredential?.privateKey,
-          passphrase: values.passphrase ?? storedCredential?.passphrase,
-          authType: selectedAuthType,
+          ...buildCredentialPayload({ ...values, authType: selectedAuthType }, storedCredential),
         });
 
         hideLoading();
@@ -346,7 +275,7 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
       open={open}
       onOk={() => void handleSubmit()}
       onCancel={onClose}
-      confirmLoading={createMutation.isPending || updateMutation.isPending}
+      confirmLoading={saving}
       width={600}
       centered
       destroyOnHidden
@@ -362,12 +291,7 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
         <Button key="cancel" onClick={onClose}>
           {t('common.cancel')}
         </Button>,
-        <Button
-          key="submit"
-          type="primary"
-          loading={createMutation.isPending || updateMutation.isPending}
-          onClick={() => void handleSubmit()}
-        >
+        <Button key="submit" type="primary" loading={saving} onClick={() => void handleSubmit()}>
           {t('common.save')}
         </Button>,
       ]}
@@ -476,7 +400,12 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
             <Form.Item
               label={t('devices.password')}
               name="password"
-              rules={[{ required: true, message: t('devices.password') }]}
+              rules={[{ required: !storedCredential?.hasPassword, message: t('devices.password') }]}
+              extra={
+                storedCredential?.hasPassword
+                  ? '留空沿用已保存密码。更换地址、端口或账号后需重新输入。'
+                  : undefined
+              }
             >
               <Input.Password />
             </Form.Item>
@@ -503,26 +432,27 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
               rules={[
                 {
                   required: !(
-                    storedCredential?.authType === 'PrivateKey' && storedCredential.privateKey
+                    storedCredential?.authType === 'PrivateKey' && storedCredential.hasPrivateKey
                   ),
                   message: '请选择私钥文件',
                 },
               ]}
               extra={
-                storedCredential?.authType === 'PrivateKey' && storedCredential.privateKey
+                storedCredential?.authType === 'PrivateKey' && storedCredential.hasPrivateKey
                   ? '已保存私钥，留空表示保持不变'
                   : undefined
               }
             >
               <Input
-                placeholder="C:\\Users\\admin\\.ssh\\id_rsa"
+                readOnly
+                placeholder="请点击浏览选择私钥文件"
                 addonAfter={
                   <Button
                     size="small"
                     icon={<UploadOutlined />}
                     onClick={() =>
                       void handleSelectFile('privateKeyPath', [
-                        { name: 'Private Keys', extensions: ['pem', 'key', 'ppk', 'txt'] },
+                        { name: 'Private Keys', extensions: ['pem', 'key', 'ppk', 'txt', '*'] },
                       ])
                     }
                   >
@@ -531,7 +461,15 @@ const DeviceModal: React.FC<DeviceModalProps> = ({ open, device, onClose, onSucc
                 }
               />
             </Form.Item>
-            <Form.Item label="私钥密码(可选)" name="passphrase">
+            <Form.Item
+              label="私钥密码(可选)"
+              name="passphrase"
+              extra={
+                storedCredential?.hasPassphrase
+                  ? '使用原私钥时，未编辑此项将保留已存口令'
+                  : undefined
+              }
+            >
               <Input.Password />
             </Form.Item>
           </>

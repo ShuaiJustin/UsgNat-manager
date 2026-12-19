@@ -120,3 +120,34 @@ export class SecretStorage {
       .digest('hex');
   }
 }
+
+// The purpose is authenticated inside the encrypted payload. Never export a credential
+// or another protected value as a firewall configuration.
+export const protectDeviceBackup = async (
+  store: Pick<SecretStorage, 'protect'>,
+  config: string
+) => {
+  if (!config.trim()) throw new Error('设备配置为空，无法备份');
+  const payload = await store.protect(JSON.stringify({ purpose: 'device-config-v1', config }));
+  return JSON.stringify({ version: 1, protectedConfig: payload });
+};
+export const readDeviceBackup = async (
+  store: Pick<SecretStorage, 'reveal' | 'isProtected'>,
+  content: string
+) => {
+  const envelope = JSON.parse(content);
+  if (
+    envelope?.version !== 1 ||
+    typeof envelope.protectedConfig !== 'string' ||
+    !store.isProtected(envelope.protectedConfig)
+  )
+    throw new Error('请选择加密的设备配置备份文件');
+  const value = JSON.parse(await store.reveal(envelope.protectedConfig));
+  if (
+    value?.purpose !== 'device-config-v1' ||
+    typeof value.config !== 'string' ||
+    !value.config.trim()
+  )
+    throw new Error('设备配置备份内容无效');
+  return value.config as string;
+};

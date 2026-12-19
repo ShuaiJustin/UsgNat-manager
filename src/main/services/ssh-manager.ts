@@ -694,6 +694,7 @@ export class SSHManager extends EventEmitter {
         line === '' ||
         /^[<[].*[>\]]#?\s*$/.test(line) ||
         line.startsWith('display current-configuration') ||
+        line.startsWith('display saved-configuration') ||
         line === 'quit' ||
         line === 'return' ||
         /^[>#$]/.test(line)

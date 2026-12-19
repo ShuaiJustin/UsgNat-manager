@@ -585,6 +585,14 @@ const Settings: React.FC = () => {
           t={t}
           onBackupData={handleBackupData}
           onRestoreData={() => void handleRestoreData()}
+          onExportDeviceConfig={async () => {
+            try {
+              if (await window.electronAPI.backup.exportDeviceConfig())
+                message.success('已导出设备配置，请妥善保管明文文件');
+            } catch (error) {
+              message.error(getErrorMessage(error, '设备配置导出失败'));
+            }
+          }}
           onClearData={handleClearData}
           onExportConfig={handleExportConfig}
           onImportConfig={handleImportConfig}

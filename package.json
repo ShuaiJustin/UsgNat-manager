@@ -1,6 +1,6 @@
 {
   "name": "usg-nat-manager",
-  "version": "1.1.16",
+  "version": "1.1.17",
   "description": "华为USG防火墙NAT管理软件",
   "main": "dist/main/main.js",
   "author": "Crystal",
@@ -37,13 +37,13 @@
     "crypto-js": "^4.2.0",
     "dayjs": "^1.11.10",
     "https-proxy-agent": "^7.0.2",
-    "i18next": "^25.6.0",
+    "i18next": "^26.7.2",
     "node-schedule": "^2.1.1",
-    "nodemailer": "^9.0.3",
+    "nodemailer": "^10.6.8",
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
-    "react-i18next": "^16.2.1",
-    "react-router-dom": "^6.20.1",
+    "react-i18next": "^17.1.13",
+    "react-router-dom": "^7.18.8",
     "ssh2": "^1.15.0",
     "winston": "^3.11.0",
     "zustand": "^4.4.7"
@@ -58,12 +58,12 @@
     "@types/ssh2": "^1.11.19",
     "@typescript-eslint/eslint-plugin": "^8.46.2",
     "@typescript-eslint/parser": "^8.46.2",
-    "@vitejs/plugin-react": "^4.2.1",
+    "@vitejs/plugin-react": "^5.2.0",
     "autoprefixer": "^10.4.16",
     "concurrently": "^8.2.2",
     "cross-env": "^7.0.3",
-    "electron": "^43.1.1",
-    "electron-builder": "^26.0.12",
+    "electron": "^43.10.1",
+    "electron-builder": "^26.18.0",
     "eslint": "^9.38.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-prettier": "^5.5.4",
@@ -75,7 +75,7 @@
     "rcedit": "^4.0.1",
     "tailwindcss": "^3.3.6",
     "typescript": "^5.3.3",
-    "vite": "^5.0.8",
+    "vite": "^7.3.8",
     "wait-on": "^7.2.0"
   },
   "build": {
@@ -207,5 +207,10 @@
       "backgroundColor": "#ffffff"
     },
     "publish": null
+  },
+  "overrides": {
+    "tar@7": "^8.1.10",
+    "semver@7": "^7.8.6",
+    "minimatch@9 || 10": "^11.0.19"
   }
 }

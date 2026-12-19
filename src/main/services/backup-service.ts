@@ -141,7 +141,7 @@ class BackupService {
         throw new Error('备份凭据密钥不匹配，无法跨机恢复认证；原数据未变更');
       }
       // All OS/AES decryptions are checked before deleting anything; migrate old plaintext safely.
-      await this.protectBackupSecrets(data);
+      await this.protectBackupSecrets(data, true);
       data.devices = data.devices.map((device) => ({ ...device, online: false }));
       data.configs = data.configs.map((config) =>
         config.key === 'automation'
@@ -170,7 +170,7 @@ class BackupService {
     }
   }
 
-  private async protectBackupSecrets(data: BackupData): Promise<void> {
+  private async protectBackupSecrets(data: BackupData, restoring = false): Promise<void> {
     for (const credential of data.credentials) {
       if (credential.secretRef?.startsWith('credential:v1:')) {
         const plain = await secretStorage.reveal(
@@ -181,6 +181,7 @@ class BackupService {
           !value ||
           typeof value !== 'object' ||
           Array.isArray(value) ||
+          (restoring && credential.authType === 'Password' && !value.password) ||
           (value.password !== undefined && typeof value.password !== 'string') ||
           (value.passphrase !== undefined && typeof value.passphrase !== 'string')
         )
@@ -188,14 +189,23 @@ class BackupService {
         credential.secretRef = 'credential:v1:' + (await secretStorage.protect(plain));
       } else if (credential.secretRef) {
         const password = await secretStorage.reveal(credential.secretRef);
+        if (restoring && credential.authType === 'Password' && !password)
+          throw new Error('备份凭据缺少密码');
         credential.secretRef =
           'credential:v1:' + (await secretStorage.protect(JSON.stringify({ password })));
       }
-      if (credential.privateKey) {
-        const plain = secretStorage.isProtected(credential.privateKey)
-          ? await secretStorage.reveal(credential.privateKey)
-          : credential.privateKey;
-        credential.privateKey = await secretStorage.protect(plain);
+      for (const field of ['privateKey', 'certificate'] as const) {
+        const value = credential[field];
+        if (!value) continue;
+        const plain = secretStorage.isProtected(value) ? await secretStorage.reveal(value) : value;
+        if (
+          restoring &&
+          field === 'privateKey' &&
+          credential.authType === 'PrivateKey' &&
+          !plain.trim()
+        )
+          throw new Error('备份凭据缺少私钥');
+        credential[field] = await secretStorage.protect(plain);
       }
     }
     for (const config of data.configs) {

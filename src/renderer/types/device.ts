@@ -13,18 +13,12 @@ export interface Device {
 }
 
 export interface Credential {
-  id: string;
   deviceId: string;
   authType: 'Password' | 'PrivateKey' | 'Certificate' | 'MultiFactor';
   username?: string;
-  password?: string;
-  secretRef?: string;
-  privateKey?: string;
-  passphrase?: string;
-  certificate?: string;
-  mfaType?: 'TOTP' | 'SMS' | 'Email' | 'Hardware';
-  createdAt: Date;
-  updatedAt: Date;
+  hasPassword: boolean;
+  hasPrivateKey: boolean;
+  hasPassphrase: boolean;
 }
 
 export interface ConnectionTestResult {

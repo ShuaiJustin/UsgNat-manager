@@ -6,12 +6,21 @@ import fs from 'fs/promises';
 import path from 'path';
 import { ipMonitor, IPChangeEvent, type IPMonitorConfig } from './ip-monitor';
 import { sshManager, type SSHConfig } from './ssh-manager';
-import { usgParser, parseStoredRuleSyntax, type ParsedNatRule } from './usg-parser';
+import {
+  equalDeviceRules,
+  splitSaveCommands,
+  usgParser,
+  parseStoredRuleSyntax,
+  type ParsedNatRule,
+} from './usg-parser';
 import { deviceRuleSnapshots } from './device-rule-snapshots';
 import { logger } from './logger';
+import { secretStorage } from './secret-protection';
+import { protectDeviceBackup } from './secret-storage';
 import { notifier } from './notifier';
 import { credentialManager } from './credential-manager';
 import { prisma } from './prisma-client';
+import { natSaveState } from './nat-save-state';
 import {
   AutomationRunController,
   ManualConfirmationRequestController,
@@ -606,18 +615,15 @@ class AutomationService extends EventEmitter {
 
       // 生成备份文件名
       const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+      if (!/^[a-zA-Z0-9_-]+$/.test(deviceId)) throw new Error('设备标识无效');
       const filename = `device-${deviceId}-${timestamp}.cfg`;
       const filePath = path.join(this.deviceBackupDir, filename);
 
-      // 保存备份
-      const backupData = {
-        deviceId,
-        deviceName,
-        timestamp: new Date().toISOString(),
-        config: result.output,
-      };
-
-      await fs.writeFile(filePath, JSON.stringify(backupData, null, 2), 'utf-8');
+      await fs.writeFile(filePath, await protectDeviceBackup(secretStorage, result.output), {
+        encoding: 'utf8',
+        flag: 'wx',
+        mode: 0o600,
+      });
       await logger.info('设备备份', `设备 ${deviceName} 配置已备份`, { filename });
 
       // 清理旧备份
@@ -682,7 +688,9 @@ class AutomationService extends EventEmitter {
   private async rollbackDeviceRules(
     deviceId: string,
     deviceName: string,
-    oldRules: RuleSnapshot[]
+    oldRules: RuleSnapshot[],
+    before: ParsedNatRule[],
+    expected: ParsedNatRule[]
   ): Promise<boolean> {
     try {
       await logger.info('规则回滚', `开始回滚设备 ${deviceName} 的规则`);
@@ -694,16 +702,12 @@ class AutomationService extends EventEmitter {
       );
 
       if (!currentRulesResult.success) throw new Error('回滚前无法读取设备现状');
-      usgParser.parseNatServerSnapshot(
+      const actual = usgParser.parseNatServerSnapshot(
         currentRulesResult.output || '',
         currentRulesResult.complete === true
       );
-
-      const commands = buildScopedRollbackCommands(
-        oldRules,
-        currentRulesResult.success ? currentRulesResult.output : undefined,
-        usgParser
-      );
+      const commands = buildScopedRollbackCommands(before, expected, actual);
+      if (!commands.length) return true;
 
       deviceRuleSnapshots.invalidate(deviceId);
       const rollbackResult = await sshManager.executeBatchCommands(deviceId, commands);
@@ -720,21 +724,7 @@ class AutomationService extends EventEmitter {
         restored.output || '',
         restored.complete === true
       );
-      for (const oldRule of oldRules) {
-        const restoredRule = restoredRules.find((rule) => rule.ruleName === oldRule.ruleName);
-        if (
-          !restoredRule ||
-          restoredRule.globalIp !== oldRule.globalIp ||
-          restoredRule.insideIp !== oldRule.insideIp ||
-          restoredRule.globalPort !== oldRule.globalPort ||
-          restoredRule.insidePort !== oldRule.insidePort ||
-          restoredRule.protocol !== oldRule.protocol ||
-          Boolean(restoredRule.noReverse) !== Boolean(oldRule.noReverse) ||
-          Boolean(restoredRule.unrRoute) !== Boolean(oldRule.unrRoute)
-        ) {
-          throw new Error(`规则 ${oldRule.ruleName} 回滚未通过验证`);
-        }
-      }
+      if (!equalDeviceRules(restoredRules, before)) throw new Error('设备回滚未通过完整快照验证');
 
       // 恢复数据库
       for (const rule of oldRules) {
@@ -761,7 +751,8 @@ class AutomationService extends EventEmitter {
     deviceId: string,
     deviceName: string,
     newIP: string,
-    rules: RuleSnapshot[]
+    rules: RuleSnapshot[],
+    expected: ParsedNatRule[]
   ): Promise<boolean> {
     try {
       const verifyCommand = 'display current-configuration | include nat server';
@@ -775,7 +766,14 @@ class AutomationService extends EventEmitter {
         return false;
       }
 
-      usgParser.parseNatServerSnapshot(result.output || '', result.complete === true);
+      const snapshot = usgParser.parseNatServerSnapshot(
+        result.output || '',
+        result.complete === true
+      );
+      if (!equalDeviceRules(snapshot, expected)) {
+        await logger.warning('规则验证', '设备完整规则与预期不一致，未保存');
+        return false;
+      }
 
       const issues = getUpdatedRuleVerificationIssues(rules, newIP, result.output, usgParser);
       if (issues.length > 0) {
@@ -908,6 +906,10 @@ class AutomationService extends EventEmitter {
     let backupPath: string | null = null;
     let oldRules: RuleSnapshot[] = [];
     let writeAttempted = false;
+    let saveAttempted = false;
+    const saveState = natSaveState(deviceId);
+    let before: ParsedNatRule[] = [];
+    let expected: ParsedNatRule[] = [];
 
     try {
       // 1. 完整性检查（如果启用）
@@ -937,14 +939,12 @@ class AutomationService extends EventEmitter {
         currentRulesResult.complete === true
       );
       const byName = new Map(observed.map((rule) => [rule.ruleName, rule]));
-      const byEndpoint = new Map(
-        observed
-          .filter((rule) => rule.addSyntax === 'endpoint')
-          .map((rule) => [
-            `${rule.protocol}:${rule.globalPort}:${rule.insideIp}:${rule.insidePort}`,
-            rule,
-          ])
-      );
+      const byEndpoint = new Map<string, ParsedNatRule | null>();
+      for (const rule of observed) {
+        if (rule.addSyntax !== 'endpoint') continue;
+        const key = [rule.protocol, rule.globalPort, rule.insideIp, rule.insidePort].join(':');
+        byEndpoint.set(key, byEndpoint.has(key) ? null : rule);
+      }
       // O(local rules + observed rules); explicit managed scope never creates missing device rules.
       oldRules = rules.map((rule) => {
         const actual =
@@ -968,6 +968,9 @@ class AutomationService extends EventEmitter {
         }
         return { ...actual, id: rule.id };
       });
+      if (new Set(oldRules.map((rule) => rule.ruleName)).size !== oldRules.length)
+        throw new Error('多条受管规则匹配到同一条设备规则，请重新拉取确认');
+      await saveState.confirmPrevious(observed);
       const changedRules = oldRules.filter((rule) => rule.globalIp !== newIP);
       if (!changedRules.length) {
         await prisma.natRule.updateMany({
@@ -1059,6 +1062,7 @@ class AutomationService extends EventEmitter {
         const actual = freshByName.get(rule.ruleName);
         if (
           !actual ||
+          actual.addSyntax !== rule.addSyntax ||
           actual.globalIp !== rule.globalIp ||
           actual.globalPort !== rule.globalPort ||
           actual.insideIp !== rule.insideIp ||
@@ -1070,14 +1074,16 @@ class AutomationService extends EventEmitter {
           throw new Error('确认或备份期间设备受管规则已变化，请重新对账确认');
         }
       }
-      const commands = buildBatchUpdateIPCommands(
-        changedRules,
-        newIP,
-        freshRead.output || '',
-        usgParser
+      before = freshRules;
+      const changing = new Set(changedRules.map((rule) => rule.ruleName));
+      expected = freshRules.map((rule) =>
+        changing.has(rule.ruleName) ? { ...rule, globalIp: newIP } : rule
+      );
+      const commands = splitSaveCommands(
+        buildBatchUpdateIPCommands(changedRules, newIP, freshRead.output || '', usgParser)
       );
 
-      // 验证命令序列（确保至少包含system-view和save）
+      // Running configuration only. Save is a separate, verified operation.
       if (commands.length < 3) {
         throw new Error('生成的命令序列无效');
       }
@@ -1100,6 +1106,13 @@ class AutomationService extends EventEmitter {
       if (this.updateRuns.isCancelled(token) || mandatoryUpdateBusinessGate.isBlocked())
         throw new Error('更新已取消，未开始设备写入');
 
+      // Persist before dispatch so a lost acknowledgement or restart cannot turn
+      // a running-only change into a successful reconciliation.
+      await saveState.mark();
+      if (this.updateRuns.isCancelled(token) || mandatoryUpdateBusinessGate.isBlocked()) {
+        await saveState.clear();
+        throw new Error('更新已取消，未开始设备写入');
+      }
       // SSH batches can partially apply; failed results remain unknown until another read.
       writeAttempted = true;
       // The rules page must re-read this device; its cached snapshot is about to be wrong.
@@ -1118,8 +1131,19 @@ class AutomationService extends EventEmitter {
 
       // Mandatory device verification precedes marking local state successful.
       assertRuleVerificationSucceeded(
-        await this.verifyRules(deviceId, device.name, newIP, oldRules)
+        await this.verifyRules(deviceId, device.name, newIP, oldRules, expected)
       );
+      // Once save has started its outcome can be unknown. Never undo verified running
+      // rules or repeat save on a missing acknowledgement.
+      saveAttempted = true;
+      const saved = await sshManager
+        .executeBatchCommands(deviceId, ['save', 'y'])
+        .catch((error: unknown) => ({ success: false, error: getErrorMessage(error) }));
+      if (!saved.success)
+        throw new Error(
+          '运行配置已核验，但保存结果未确认，请在设备上核查启动配置：' + (saved.error || '未知错误')
+        );
+      await saveState.clear();
       await prisma.natRule.updateMany({
         where: { deviceId, id: { in: rules.map((rule) => rule.id) }, enabled: true },
         data: { globalIp: newIP },
@@ -1141,10 +1165,17 @@ class AutomationService extends EventEmitter {
 
       // 6. 自动回滚（如果启用）
       const backupOptions = runConfig.backupOptions || [];
-      if (writeAttempted && backupOptions.includes('autoRollback')) {
+      if (writeAttempted && !saveAttempted && backupOptions.includes('autoRollback')) {
         await logger.info('规则回滚', `设备 ${device.name} 更新失败，开始自动回滚`);
-        const rollbackSuccess = await this.rollbackDeviceRules(deviceId, device.name, oldRules);
+        const rollbackSuccess = await this.rollbackDeviceRules(
+          deviceId,
+          device.name,
+          oldRules,
+          before,
+          expected
+        );
         if (rollbackSuccess) {
+          await saveState.clear();
           await logger.success('规则回滚', `设备 ${device.name} 已成功回滚到更新前状态`);
         } else {
           await logger.error('规则回滚', `设备 ${device.name} 回滚失败，请手动检查设备配置`);

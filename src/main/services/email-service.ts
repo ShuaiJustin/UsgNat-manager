@@ -65,7 +65,7 @@ export interface EmailOptions {
  */
 class EmailService {
   private config: SMTPConfig | null = null;
-  private transporter: nodemailer.Transporter | null = null;
+  private transporter: ReturnType<typeof nodemailer.createTransport> | null = null;
 
   /**
    * 配置SMTP
@@ -175,7 +175,7 @@ class EmailService {
       throw new Error(validationError);
     }
 
-    let transporter: nodemailer.Transporter | null = null;
+    let transporter: ReturnType<typeof nodemailer.createTransport> | null = null;
     try {
       await logger.info('邮件服务', '开始发送测试邮件', {
         host: config.host,
@@ -528,7 +528,7 @@ class EmailService {
    * 验证配置
    */
   async verifyConfig(config: SMTPConfig): Promise<boolean> {
-    let transporter: nodemailer.Transporter | null = null;
+    let transporter: ReturnType<typeof nodemailer.createTransport> | null = null;
     try {
       transporter = nodemailer.createTransport(createBaseTransportConfig(config));
 

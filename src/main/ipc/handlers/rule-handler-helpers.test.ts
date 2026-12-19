@@ -448,3 +448,64 @@ test('legacy ambiguous identities fail closed until a complete device read persi
   assert.throws(() => helpers.getRuleSyncPreview('d', [], [local]), /历史身份不明确/);
   assert.throws(() => usgParser.generateSyncToDeviceCommands([], [local]), /历史身份不明确/);
 });
+
+test('manual rollback refuses concurrent insert, deletion or third-party edits', async () => {
+  const other = { ...rule, ruleName: 'unrelated', globalPort: '443' };
+  const edited = { ...rule, globalIp: '5.6.7.8' };
+  for (const actual of [
+    [edited, other, { ...other, ruleName: 'added' }],
+    [edited],
+    [{ ...edited, insidePort: '99' }, other],
+  ]) {
+    let rollback = false;
+    const result = await helpers.executeVerifiedRuleWrite([rule, other], [edited, other], {
+      backup: async () => 'backup',
+      execute: async () => ({ success: true }),
+      read: async () => actual,
+      rollback: async () => {
+        rollback = true;
+        return { success: true };
+      },
+    });
+    assert.equal(rollback, false);
+    assert.equal(result.status, 'partial');
+  }
+});
+test('batch IP preview and commands retain live mappings and skip unchanged rules', () => {
+  const draft = { ...rule, insideIp: '192.168.1.77', insidePort: '8080', globalPort: '8088' };
+  const target = helpers.getBatchIPTarget([rule], [draft], '5.6.7.8');
+  assert.deepEqual(target, [{ ...rule, globalIp: '5.6.7.8' }]);
+  assert.ok(
+    usgParser
+      .generateBatchUpdateIPCommands([draft], '5.6.7.8', [rule])
+      .includes(usgParser.generateNatServerCommand(target[0]))
+  );
+  assert.deepEqual(helpers.getBatchIPTarget([rule], [draft], rule.globalIp), [rule]);
+  assert.deepEqual(usgParser.generateBatchUpdateIPCommands([draft], rule.globalIp, [rule]), []);
+});
+test('partial rollback is limited to the actual delta', async () => {
+  const untouched = { ...rule, ruleName: 'keep', globalPort: '1234' };
+  const changed = { ...rule, globalIp: '5.6.7.8' };
+  let state = [untouched];
+  let scoped;
+  await helpers.executeVerifiedRuleWrite([rule, untouched], [changed, untouched], {
+    backup: async () => 'backup',
+    execute: async () => ({ success: false }),
+    read: async () => state,
+    rollback: async (remove, restore) => {
+      scoped = { remove, restore };
+      state = [rule, untouched];
+      return { success: true };
+    },
+  });
+  assert.deepEqual(scoped, { remove: [], restore: [rule] });
+});
+
+test('batch preview refuses absent named rules and edited anonymous endpoints', () => {
+  assert.throws(() => helpers.getBatchIPTarget([], [rule], '5.6.7.8'), /未找到匹配规则/);
+  const live = { ...rule, addSyntax: 'endpoint' as const };
+  assert.throws(
+    () => helpers.getBatchIPTarget([live], [{ ...live, insidePort: '99' }], '5.6.7.8'),
+    /未找到匹配规则/
+  );
+});

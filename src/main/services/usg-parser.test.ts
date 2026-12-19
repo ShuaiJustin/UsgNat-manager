@@ -370,72 +370,19 @@ test('deletes named NAT server rules by the device rule name', () => {
   );
 });
 
-test('batch IP update adds selected rules when no current device rules are provided', () => {
-  const commands = usgParser.generateBatchUpdateIPCommands(
-    [
-      {
-        ruleName: 'test122',
-        protocol: 'TCP',
-        globalIp: '180.158.214.247',
-        globalPort: '18444',
-        insideIp: '192.168.1.164',
-        insidePort: '18444',
-        enabled: true,
-        noReverse: false,
-      },
-    ],
-    '116.232.123.242'
-  );
-
-  assert.equal(
-    commands[1],
-    'nat server test122 protocol tcp global 116.232.123.242 18444 inside 192.168.1.164 18444'
-  );
-  assert.equal(commands.includes('undo nat server name test122'), false);
-  assert.equal(
-    commands.includes(
-      'undo nat server protocol tcp global 180.158.214.247 18444 inside 192.168.1.164 18444'
-    ),
-    false
-  );
-});
-
-test('batch IP update never deletes another named rule merely because endpoints match', () => {
-  const commands = usgParser.generateBatchUpdateIPCommands(
-    [
-      {
-        ruleName: 'local-web',
-        protocol: 'TCP',
-        globalIp: '180.158.214.247',
-        globalPort: '18444',
-        insideIp: '192.168.1.164',
-        insidePort: '18444',
-        enabled: true,
-        noReverse: false,
-      },
-    ],
-    '116.232.123.242',
-    [
-      {
-        ruleName: 'device-web',
-        protocol: 'TCP',
-        globalIp: '180.158.214.247',
-        globalPort: '18444',
-        insideIp: '192.168.1.164',
-        insidePort: '18444',
-        enabled: true,
-        noReverse: false,
-        addSyntax: 'name-keyword',
-      },
-    ]
-  );
-
-  assert.ok(!commands.some((command) => command.startsWith('undo nat server')));
-  assert.ok(
-    commands.includes(
-      'nat server local-web protocol tcp global 116.232.123.242 18444 inside 192.168.1.164 18444'
-    )
-  );
+test('batch IP changes reject missing or differently named live rules, including identical endpoints', () => {
+  const live = { ...safetyRule, ruleName: 'live' };
+  for (const before of [[], [live]]) {
+    assert.throws(
+      () =>
+        usgParser.generateBatchUpdateIPCommands(
+          [{ ...live, ruleName: 'draft' }],
+          '5.6.7.8',
+          before
+        ),
+      /未找到匹配规则/
+    );
+  }
 });
 
 test('batch IP update preserves direct-name syntax from USG6330 device rules', () => {
@@ -530,35 +477,20 @@ test('batch IP update falls back to a matching device rule name when endpoints d
   assert.equal(commands[1], 'undo nat server name web');
   assert.equal(
     commands[2],
-    'nat server name web protocol tcp global 116.232.123.242 18444 inside 192.168.1.164 18444'
+    'nat server name web protocol tcp global 116.232.123.242 18445 inside 192.168.1.164 18445'
   );
 });
 
-test('batch IP update adds selected local rules that are missing on the device', () => {
-  const commands = usgParser.generateBatchUpdateIPCommands(
-    [
-      {
-        ruleName: 'shcrystal',
-        protocol: 'TCP',
-        globalIp: '116.232.123.242',
-        globalPort: '10443',
-        insideIp: '172.16.51.10',
-        insidePort: '443',
-        enabled: true,
-        noReverse: true,
-      },
-    ],
-    '116.232.123.187',
-    usgParser.parseNatServerList(
-      'nat server commercial protocol tcp global 116.232.123.242 1234 inside 172.16.51.53 www no-reverse'
-    )
+test('only explicit sync can add a local rule to an empty device', () => {
+  assert.throws(
+    () => usgParser.generateBatchUpdateIPCommands([safetyRule], '5.6.7.8', []),
+    /未找到匹配规则/
   );
-
-  assert.deepEqual(commands.slice(0, 2), [
-    'system-view',
-    'nat server shcrystal protocol tcp global 116.232.123.187 10443 inside 172.16.51.10 443 no-reverse',
-  ]);
-  assert.equal(commands.includes('undo nat server name shcrystal'), false);
+  assert.ok(
+    usgParser
+      .generateSyncToDeviceCommands([], [safetyRule])
+      .includes(usgParser.generateNatServerCommand(safetyRule))
+  );
 });
 
 test('sync to device deletes extra named device rules by name', () => {

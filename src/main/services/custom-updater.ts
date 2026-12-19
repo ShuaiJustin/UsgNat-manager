@@ -104,6 +104,7 @@ class CustomUpdater {
   private downloadedVersionInfo: UpdateVersionInfo | null = null;
   private downloadDirectoryPath: string | null = null;
   private latestVersionInfo: UpdateVersionInfo | null = null;
+  private periodicGeneration = 0;
   private periodicCheckTimer: ReturnType<typeof setInterval> | null = null;
   private lastCheckTime: number = 0;
   private readonly maxRetries = 3;
@@ -113,6 +114,7 @@ class CustomUpdater {
    * 设置主窗口引用
    */
   setMainWindow(window: BrowserWindow) {
+    const firstWindow = !this.mainWindow;
     this.mainWindow = window;
     if (isUpdatedLaunch(process.argv)) {
       window.webContents.once('did-finish-load', () => {
@@ -124,11 +126,15 @@ class CustomUpdater {
       });
     }
 
+    if (!firstWindow) return;
+    const generation = this.periodicGeneration;
     // 延迟启动定期检查，避免影响应用启动速度
     setTimeout(() => {
       initializeUpdater(
         () => this.cleanupOldInstallers(),
-        () => this.startPeriodicCheck()
+        async () => {
+          if (generation === this.periodicGeneration) await this.startPeriodicCheck();
+        }
       ).catch((error: unknown) => {
         logger
           .error('自动更新', '初始化更新服务失败', { error: getErrorMessage(error) })
@@ -141,6 +147,7 @@ class CustomUpdater {
    * 启动定期检查更新
    */
   async startPeriodicCheck() {
+    const generation = ++this.periodicGeneration;
     if (this.periodicCheckTimer) {
       clearInterval(this.periodicCheckTimer);
       this.periodicCheckTimer = null;
@@ -152,11 +159,13 @@ class CustomUpdater {
     }
 
     const updateConfig = (await configService.getConfig<UpdateConfig>('update')) ?? {};
+    if (generation !== this.periodicGeneration) return;
     const autoCheck = updateConfig?.autoCheck !== false;
     const checkFrequency = updateConfig?.checkFrequency || 'daily';
 
     if (!autoCheck || checkFrequency === 'manual') {
       await logger.info('自动更新', '定期检查已禁用');
+      if (generation !== this.periodicGeneration) return;
       this.lastCheckTime = 0; // 重置检查时间，以便下次启用时能立即检查
       return;
     }
@@ -173,10 +182,11 @@ class CustomUpdater {
     // 如果应该立即检查，则执行一次检查
     if (shouldCheckNow) {
       await logger.info('自动更新', '执行初始/定期检查更新');
+      if (generation !== this.periodicGeneration) return;
       const checkSucceeded = await runPeriodicUpdateCheck((showNoUpdateMessage) =>
         this.checkForUpdates(showNoUpdateMessage)
       );
-      if (checkSucceeded) {
+      if (generation === this.periodicGeneration && checkSucceeded) {
         this.lastCheckTime = Date.now();
       }
     } else {
@@ -191,6 +201,7 @@ class CustomUpdater {
     // 使用最小检查间隔（1小时）作为定时器间隔，避免长时间等待
     // 在定时器回调中检查是否到了真正的检查时间
     const minCheckInterval = 60 * 60 * 1000; // 1小时
+    if (generation !== this.periodicGeneration) return;
     this.periodicCheckTimer = setInterval(async () => {
       const currentTime = Date.now();
       const timeSinceLastCheck = currentTime - this.lastCheckTime;
@@ -198,10 +209,11 @@ class CustomUpdater {
       // 如果距离上次检查已经超过配置的间隔时间，则执行检查
       if (timeSinceLastCheck >= interval) {
         await logger.info('自动更新', '执行定期检查更新');
+        if (generation !== this.periodicGeneration) return;
         const checkSucceeded = await runPeriodicUpdateCheck((showNoUpdateMessage) =>
           this.checkForUpdates(showNoUpdateMessage)
         );
-        if (checkSucceeded) {
+        if (generation === this.periodicGeneration && checkSucceeded) {
           this.lastCheckTime = Date.now();
         }
       }
@@ -212,6 +224,7 @@ class CustomUpdater {
    * 停止定期检查
    */
   stopPeriodicCheck() {
+    this.periodicGeneration++;
     if (this.periodicCheckTimer) {
       clearInterval(this.periodicCheckTimer);
       this.periodicCheckTimer = null;
@@ -653,9 +666,9 @@ class CustomUpdater {
             return;
           }
 
-          logger.info('自动更新', `跟随重定向 (${redirectCount + 1}/${maxRedirects})`, {
-            from: url,
-            to: redirectUrl,
+          void logger.info('自动更新', '跟随重定向', {
+            redirectCount: redirectCount + 1,
+            maxRedirects,
           });
 
           isSettled = true;

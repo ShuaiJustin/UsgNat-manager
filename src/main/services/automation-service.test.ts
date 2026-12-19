@@ -6,7 +6,13 @@ import vm from 'node:vm';
 import ts from 'typescript';
 import { setImmediate } from 'node:timers';
 import * as helpers from './automation-service-helpers.ts';
-import { usgParser, parseStoredRuleSyntax } from './usg-parser.ts';
+import * as configHelpers from './config-service-helpers.ts';
+import {
+  equalDeviceRules,
+  splitSaveCommands,
+  usgParser,
+  parseStoredRuleSyntax,
+} from './usg-parser.ts';
 import { MandatoryUpdateBusinessGate } from './mandatory-update-business-gate.ts';
 import { selectFirewallWANIP, FIREWALL_DEFAULT_ROUTE_COMMAND } from './firewall-public-ip.ts';
 
@@ -16,6 +22,7 @@ function fixture(
   options: {
     backupFails?: boolean;
     batchFails?: boolean;
+    saveFails?: boolean;
     alreadyCurrent?: boolean;
     incompleteRead?: boolean;
     verifyMismatch?: boolean;
@@ -87,8 +94,11 @@ function fixture(
     invalidateObservation() {},
   });
   const mutations: string[][] = [];
+  const saves: number[] = [];
   const databaseWrites: any[] = [];
   const reads: string[] = [];
+  let pendingSave = false;
+  let persisted = observed;
   let batchFails = options.batchFails || false;
   let batchHook: (() => Promise<void>) | null = null;
   const device = {
@@ -121,6 +131,8 @@ function fixture(
     async disconnect() {},
     async executeCommand(_id: string, command: string) {
       reads.push(command);
+      if (command.includes('display saved-configuration'))
+        return { success: true, complete: true, output: persisted };
       if (command === FIREWALL_DEFAULT_ROUTE_COMMAND)
         return {
           success: true,
@@ -154,6 +166,15 @@ GigabitEthernet0/0/1 192.168.1.1/24 up up`,
       };
     },
     async executeBatchCommands(_id: string, commands: string[]) {
+      if (commands[0] === 'save') {
+        assert.deepEqual(Array.from(commands), ['save', 'y']);
+        if (!options.saveFails) persisted = observed;
+        saves.push(reads.filter((item) => item.includes('include nat server')).length);
+        return {
+          success: !options.saveFails,
+          error: options.saveFails ? 'no confirmation' : undefined,
+        };
+      }
       mutations.push(commands);
       await batchHook?.();
       if (batchFails) return { success: false, error: 'connection lost' };
@@ -210,9 +231,11 @@ GigabitEthernet0/0/1 192.168.1.1/24 up up`,
         return { cancel() {} };
       },
     },
+    './secret-storage': { protectDeviceBackup: async () => 'protected' },
+    './secret-protection': { secretStorage: {} },
     './ip-monitor': { ipMonitor: monitor },
     './ssh-manager': { sshManager: ssh },
-    './usg-parser': { usgParser, parseStoredRuleSyntax },
+    './usg-parser': { equalDeviceRules, splitSaveCommands, usgParser, parseStoredRuleSyntax },
     './firewall-public-ip': { selectFirewallWANIP, FIREWALL_DEFAULT_ROUTE_COMMAND },
     './logger': {
       logger: {
@@ -254,6 +277,15 @@ GigabitEthernet0/0/1 192.168.1.1/24 up up`,
     },
     './prisma-client': {
       prisma: {
+        config: {
+          findUnique: async () => (pendingSave ? { value: 'true' } : null),
+          upsert: async () => {
+            pendingSave = true;
+          },
+          deleteMany: async () => {
+            pendingSave = false;
+          },
+        },
         device: {
           findMany: async ({ where }: any) =>
             devices.filter((item) => item.enabled && where.id.in.includes(item.id)),
@@ -292,6 +324,18 @@ GigabitEthernet0/0/1 192.168.1.1/24 up up`,
     './mandatory-update-business-gate': { mandatoryUpdateBusinessGate: gate },
     '../ip-check-sources': { DEFAULT_IP_CHECK_SOURCES: ['test'] },
   };
+  modules['./config-service-helpers'] = configHelpers;
+  const saveModule = ts.transpileModule(
+    readFileSync(new URL('./nat-save-state.ts', import.meta.url), 'utf8'),
+    {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    }
+  );
+  modules['./nat-save-state'] = {};
+  vm.runInNewContext(saveModule.outputText, {
+    exports: modules['./nat-save-state'],
+    require: (name: string) => modules[name],
+  });
   const source = readFileSync(new URL('./automation-service.ts', import.meta.url), 'utf8');
   const compiled = ts.transpileModule(source, {
     compilerOptions: {
@@ -347,6 +391,7 @@ GigabitEthernet0/0/1 192.168.1.1/24 up up`,
     monitor,
     config,
     mutations,
+    saves,
     databaseWrites,
     reads,
     timers,
@@ -376,6 +421,9 @@ GigabitEthernet0/0/1 192.168.1.1/24 up up`,
     },
     setBatchFails(value: boolean) {
       batchFails = value;
+    },
+    confirmStartup() {
+      persisted = observed;
     },
     setObserved(value: string) {
       observed = value;
@@ -711,7 +759,10 @@ test(
 test('rollback restores the device observation rather than stale cached IP', async () => {
   const f = fixture();
   f.setObserved('nat server web protocol tcp global 9.9.9.9 80 inside 192.168.1.2 80');
-  f.setBatchHook(async () => f.setBatchFails(f.mutations.length === 1));
+  f.setBatchHook(async () => {
+    if (f.mutations.length === 1) f.setObserved('');
+    f.setBatchFails(f.mutations.length === 1);
+  });
   f.service.updateConfig({ ...f.config, backupOptions: ['autoRollback'] });
   const result = await f.service.manualUpdate('2.2.2.2');
   assert.equal(result.success, false);
@@ -1108,5 +1159,35 @@ test('named synthetic-looking identities and ambiguous legacy rows never claim a
     const result = await f.service.manualUpdate('2.2.2.2');
     assert.equal(result.success, false);
     assert.equal(f.mutations.length, 0);
+  }
+});
+
+test('automation saves once after successful read-back, never on mismatch or during rollback', async () => {
+  for (const setup of [{}, { verifyMismatch: true }, { saveFails: true }]) {
+    const f = fixture(setup);
+    f.service.updateConfig({ ...f.config, backupOptions: ['autoRollback'] });
+    const result = await f.service.manualUpdate('2.2.2.2');
+    assert.ok(f.mutations.every((batch) => !batch.includes('save')));
+    assert.deepEqual(f.saves, setup.verifyMismatch ? [] : [3]);
+    assert.equal(f.mutations.length, 1);
+    assert.equal(result.success, !setup.saveFails && !setup.verifyMismatch);
+    assert.equal(f.databaseWrites.length, result.success ? 1 : 0);
+  }
+});
+
+test('unchanged running rules never hide an unacknowledged save or verification failure', async () => {
+  for (const setup of [{ saveFails: true }, { natReadFailure: { at: 3, error: 'lost read' } }]) {
+    const f = fixture(setup);
+    f.service.updateConfig(f.config);
+    assert.equal((await f.service.manualUpdate('2.2.2.2')).success, false);
+    assert.equal((await f.service.manualUpdate('2.2.2.2')).success, false);
+    assert.equal(f.databaseWrites.length, 0);
+    assert.equal(f.mutations.length, 1);
+    assert.equal(f.saves.length, setup.saveFails ? 1 : 0);
+    assert.equal((await f.service.manualUpdate('3.3.3.3')).success, false);
+    assert.equal(f.mutations.length, 1);
+    f.confirmStartup();
+    assert.equal((await f.service.manualUpdate('2.2.2.2')).success, true);
+    assert.equal(f.mutations.length, 1);
   }
 });

@@ -186,7 +186,8 @@ const applyStoredConfigurationNow = async (
       );
     }
   }
-  if (!type || type === 'all' || type === 'update') queueUpdaterConfiguration();
+  // Initial scheduling belongs to setMainWindow, after cleanup of old installers.
+  if (type === 'all' || type === 'update') queueUpdaterConfiguration();
 };
 
 const configurationLifecycle = new ConfigurationLifecycle({

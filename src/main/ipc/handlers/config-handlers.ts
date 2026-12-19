@@ -8,7 +8,7 @@ import { type SMTPConfig, emailService } from '../../services/email-service';
 import { logger } from '../../services/logger';
 import { notifier } from '../../services/notifier';
 import { mandatoryUpdateBusinessGate } from '../../services/mandatory-update-business-gate';
-import { getErrorMessage } from './shared';
+import { getErrorMessage, requireSelection } from './shared';
 
 type ConfigPayload = Record<string, unknown>;
 
@@ -140,8 +140,9 @@ export function registerConfigHandlers(lifecycle: ConfigHandlerLifecycle = {}) {
     }
   });
 
-  ipcMain.handle('config:import', async (_event, filePath: string) => {
+  ipcMain.handle('config:import', async (event, filePath: string) => {
     try {
+      requireSelection(event.sender, filePath);
       await aroundDataChange('import', async () => {
         await configService.importConfig(filePath);
         await lifecycle.afterConfigChange?.('all');
@@ -180,8 +181,9 @@ export function registerConfigHandlers(lifecycle: ConfigHandlerLifecycle = {}) {
     }
   });
 
-  ipcMain.handle('backup:restore', async (_event, filePath: string) => {
+  ipcMain.handle('backup:restore', async (event, filePath: string) => {
     try {
+      requireSelection(event.sender, filePath);
       await aroundDataChange('restore', async () => {
         await backupService.createBackup('恢复前自动备份');
         await backupService.restoreBackup(filePath);

@@ -39,3 +39,11 @@ export type IpcResult = IpcSuccessResult | IpcFailureResult;
 
 export const getErrorMessage = (error: unknown, fallback = 'Unknown error'): string =>
   error instanceof Error ? error.message : fallback;
+
+// Selection grants belong to the originating window, never to a renderer-supplied path alone.
+const selections = new WeakMap<object, string>();
+export const rememberSelection = (sender: object, file: string) => selections.set(sender, file);
+export const requireSelection = (sender: object, file: string, consume = true) => {
+  if (!file || selections.get(sender) !== file) throw new Error('请使用文件选择窗口重新选择文件');
+  if (consume) selections.delete(sender);
+};

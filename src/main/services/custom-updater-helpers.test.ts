@@ -8,6 +8,9 @@ import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
+import { setImmediate } from 'node:timers';
+import ts from 'typescript';
 
 import * as updaterHelpers from './custom-updater-helpers.ts';
 
@@ -53,7 +56,7 @@ type UpdateStateGuard = (
 
 test('default source is the GitHub latest release manifest', () => {
   assert.deepEqual(DEFAULT_UPDATE_SERVER_URLS, [
-    'https://github.com/chengchnegcheng/UsgNat-manager/releases/latest/download/latest.json',
+    'https://github.com/ShuaiJustin/UsgNat-manager/releases/latest/download/latest.json',
   ]);
   assert.equal(
     buildLatestVersionApiUrl(DEFAULT_UPDATE_SERVER_URLS[0]),
@@ -791,4 +794,65 @@ test('withUnverifiedDownloadCleanup preserves a verified file', async (t) => {
   await withUnverifiedDownloadCleanup(filePath, async () => undefined);
 
   assert.equal(fs.existsSync(filePath), true);
+});
+
+test('overlapping updater starts and late window initialization cannot restore a stopped timer', async () => {
+  const timers = new Set<() => Promise<void>>();
+  const delayed: Array<() => void> = [];
+  let enabled = true;
+  const service = {} as typeof import('./custom-updater');
+  const modules: Record<string, unknown> = {
+    './custom-updater-helpers': updaterHelpers,
+    '../runtime-mode': { isDevMode: () => false },
+    './config-service': {
+      configService: { getConfig: async () => ({ autoCheck: enabled, checkFrequency: 'daily' }) },
+    },
+    './logger': { logger: { info: async () => {}, error: async () => {} } },
+  };
+  const source = fs.readFileSync(new URL('./custom-updater.ts', import.meta.url), 'utf8');
+  const compiled = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  vm.runInNewContext(compiled.outputText, {
+    exports: service,
+    process: { env: {}, argv: [] },
+    require: (id: string) => modules[id] ?? {},
+    setInterval: (fn: () => Promise<void>) => {
+      timers.add(fn);
+      return fn;
+    },
+    clearInterval: (fn: () => Promise<void>) => timers.delete(fn),
+    setTimeout: (fn: () => void) => delayed.push(fn),
+  });
+  const updater = service.customUpdater;
+  updater.cleanupOldInstallers = async () => {};
+  updater.setMainWindow({} as Parameters<typeof updater.setMainWindow>[0]);
+  let finish!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  let checks = 0;
+  updater.checkForUpdates = async () => {
+    if (++checks === 1) await waiting;
+    return { success: false };
+  };
+  const older = updater.startPeriodicCheck();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(checks, 1);
+  await updater.startPeriodicCheck();
+  assert.equal(timers.size, 1);
+  finish();
+  await older;
+  assert.equal(timers.size, 1);
+  const [stale] = timers;
+  enabled = false;
+  await updater.startPeriodicCheck();
+  assert.equal(timers.size, 0);
+  enabled = true;
+  updater.stopPeriodicCheck();
+  for (const callback of delayed) callback();
+  await stale();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(timers.size, 0);
+  assert.equal(checks, 2);
 });

@@ -1,7 +1,13 @@
 import type { Config, CredentialRef, Device, Log, NatRule, PrismaClient } from '@prisma/client';
 
-// 与 config-service-helpers 的 SSH_HOST_KEY_PREFIX 一致（helpers 间不做运行时 import）。
-const SSH_HOST_KEY_PREFIX = 'ssh-host:';
+import { assertValidDeviceHost } from '../ipc/handlers/device-input.ts';
+import { usgParser, parseStoredRuleSyntax, type ParsedNatRule } from './usg-parser.ts';
+
+import {
+  SSH_HOST_KEY_PREFIX,
+  NAT_SAVE_PENDING_PREFIX,
+  replaceableConfigFilter,
+} from './config-service-helpers.ts';
 
 export interface BackupData {
   devices: Device[];
@@ -13,7 +19,9 @@ export interface BackupData {
 
 export async function replaceBackupData(client: PrismaClient, data: BackupData): Promise<void> {
   // SSH 主机指纹只能经首次信任流程写入：恢复时跳过备份中的指纹并保留本机已有指纹。
-  const configs = data.configs.filter((config) => !config.key.startsWith(SSH_HOST_KEY_PREFIX));
+  const configs = data.configs.filter(
+    ({ key }) => !key.startsWith(SSH_HOST_KEY_PREFIX) && !key.startsWith(NAT_SAVE_PENDING_PREFIX)
+  );
   await client.$transaction(
     async (tx) => {
       await tx.natRule.deleteMany({});
@@ -21,13 +29,23 @@ export async function replaceBackupData(client: PrismaClient, data: BackupData):
       await tx.device.deleteMany({});
       await tx.log.deleteMany({});
       await tx.config.deleteMany({
-        where: { NOT: { key: { startsWith: SSH_HOST_KEY_PREFIX } } },
+        where: replaceableConfigFilter,
       });
       if (data.devices.length) await tx.device.createMany({ data: data.devices });
       if (data.rules.length) await tx.natRule.createMany({ data: data.rules });
       if (data.credentials.length) await tx.credentialRef.createMany({ data: data.credentials });
       if (data.logs.length) await tx.log.createMany({ data: data.logs });
       if (configs.length) await tx.config.createMany({ data: configs });
+      // An older backup must not erase a later unconfirmed device save.
+      for (const { key } of data.configs) {
+        if (key.startsWith(NAT_SAVE_PENDING_PREFIX)) {
+          await tx.config.upsert({
+            where: { key },
+            create: { key, value: 'true' },
+            update: { value: 'true' },
+          });
+        }
+      }
     },
     { timeout: 30000 }
   );
@@ -160,6 +178,11 @@ export function validateBackupPayload(payload: unknown): {
   }
   const data = result as BackupData;
   const devices = new Set(data.devices.map((device) => device.id));
+  for (const device of data.devices) {
+    assertValidDeviceHost(device.host);
+    if (!device.name.trim() || device.connectionType !== 'SSH')
+      throw new Error('备份设备名称无效或连接类型不受支持');
+  }
   const uniqueRules = new Set<string>();
   for (const rule of data.rules) {
     const unique = JSON.stringify([rule.deviceId, rule.ruleName]);
@@ -170,6 +193,12 @@ export function validateBackupPayload(payload: unknown): {
       !['TCP', 'UDP', 'ALL'].includes(rule.protocol)
     )
       throw new Error('备份规则关联、名称或协议无效');
+    usgParser.assertWritableNatRule({
+      ...rule,
+      protocol: rule.protocol as ParsedNatRule['protocol'],
+      description: rule.description ?? undefined,
+      addSyntax: parseStoredRuleSyntax(rule.addSyntax),
+    });
     uniqueRules.add(unique);
   }
   const credentialDevices = new Set<string>();
@@ -177,7 +206,10 @@ export function validateBackupPayload(payload: unknown): {
     if (
       !devices.has(credential.deviceId) ||
       credentialDevices.has(credential.deviceId) ||
-      !['Password', 'PrivateKey', 'Certificate', 'MultiFactor'].includes(credential.authType)
+      !['Password', 'PrivateKey'].includes(credential.authType) ||
+      (credential.authType === 'PrivateKey'
+        ? !credential.privateKey?.trim()
+        : !credential.secretRef)
     )
       throw new Error('备份凭据关联或认证类型无效');
     credentialDevices.add(credential.deviceId);

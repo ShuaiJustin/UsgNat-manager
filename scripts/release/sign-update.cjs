@@ -286,7 +286,7 @@ async function createReleaseManifest(installerPath, metadata, privateKeyPath, op
     policySignature: fs.readFileSync(result.policySignaturePath, 'ascii').trim(),
     files: {
       full: {
-        url: `https://github.com/chengchnegcheng/UsgNat-manager/releases/download/v${release.version}/USG-NAT-Manager-Setup-${release.version}.exe`,
+        url: `https://github.com/ShuaiJustin/UsgNat-manager/releases/download/v${release.version}/USG-NAT-Manager-Setup-${release.version}.exe`,
         size: result.size,
         sha256: result.sha256,
         signature: fs.readFileSync(result.signaturePath, 'ascii').trim(),

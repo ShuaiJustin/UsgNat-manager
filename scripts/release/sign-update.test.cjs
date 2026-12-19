@@ -44,7 +44,7 @@ test('GitHub manifest binds installer and release policy with client-compatible 
   fs.writeFileSync(installer, 'installer fixture');
   generateSigningKeyPair(privateKey, publicKey);
   const manifest = await createReleaseManifest(installer, releaseMetadata, privateKey, fixtureOptionsForKey(publicKey));
-  assert.equal(manifest.files.full.url, 'https://github.com/chengchnegcheng/UsgNat-manager/releases/download/v1.2.3/USG-NAT-Manager-Setup-1.2.3.exe');
+  assert.equal(manifest.files.full.url, 'https://github.com/ShuaiJustin/UsgNat-manager/releases/download/v1.2.3/USG-NAT-Manager-Setup-1.2.3.exe');
   const helpers = await import('../../src/main/services/custom-updater-helpers.ts');
   const key = fs.readFileSync(publicKey, 'utf8');
   assert.equal(helpers.parseVerifiedUpdateVersionInfo(JSON.parse(JSON.stringify(manifest)), key).version, '1.2.3');

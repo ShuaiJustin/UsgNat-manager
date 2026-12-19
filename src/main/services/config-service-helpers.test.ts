@@ -51,7 +51,7 @@ test('import of masked email password preserves the current secret', () => {
     mergeImportedConfig(
       'email',
       { host: 'new-host', auth: { user: 'new-user', pass: '***masked***' } },
-      { auth: { pass: 'original-secret' } }
+      { host: 'new-host', auth: { user: 'new-user', pass: 'original-secret' } }
     ),
     { host: 'new-host', auth: { user: 'new-user', pass: 'original-secret' } }
   );

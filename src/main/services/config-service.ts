@@ -6,7 +6,7 @@ import {
   isConfigType,
   type ConfigType,
   createConfigExportPayload,
-  SSH_HOST_KEY_PREFIX,
+  replaceableConfigFilter,
   mergeImportedConfig,
   removeMisplacedSecrets,
   parseStoredConfigs,
@@ -175,6 +175,7 @@ class ConfigService {
       const skipped = Object.keys(importData.configs).filter((key) => !isConfigType(key));
       if (skipped.length)
         await logger.warning('Config', 'Skipped non-importable config keys', { keys: skipped });
+      if (!entries.length) throw new Error('配置文件中没有可导入的配置项');
       const prepared = await Promise.all(
         entries.map(async ([key, value]) => {
           assertStoredConfiguration(key, value);
@@ -207,9 +208,9 @@ class ConfigService {
 
   async resetAllConfigs(): Promise<void> {
     try {
-      // SSH 主机指纹只能经首次信任流程维护，重置配置时保留。
+      // 重置用户设置不能清除 SSH 主机指纹或待核实的设备保存状态。
       await prisma.config.deleteMany({
-        where: { NOT: { key: { startsWith: SSH_HOST_KEY_PREFIX } } },
+        where: replaceableConfigFilter,
       });
       await logger.warning('Config', 'Reset all configs');
     } catch (error: unknown) {

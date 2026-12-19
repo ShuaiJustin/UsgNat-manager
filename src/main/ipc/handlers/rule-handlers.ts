@@ -3,11 +3,14 @@ import { app, ipcMain, type IpcMainInvokeEvent } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { secretStorage } from '../../services/secret-protection';
+import { protectDeviceBackup } from '../../services/secret-storage';
 import { automationService } from '../../services/automation-service';
 import { credentialManager } from '../../services/credential-manager';
 import { logger } from '../../services/logger';
 import { notifier } from '../../services/notifier';
 import { prisma } from '../../services/prisma-client';
+import { natSaveState } from '../../services/nat-save-state';
 import { sshManager } from '../../services/ssh-manager';
 import { mandatoryUpdateBusinessGate } from '../../services/mandatory-update-business-gate';
 import {
@@ -143,17 +146,7 @@ const backupDevice = async (device: Device, before: ParsedNatRule[]): Promise<st
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(
     path.join(dir, id + '.json'),
-    JSON.stringify(
-      {
-        deviceId: device.id,
-        deviceName: device.name,
-        createdAt: new Date().toISOString(),
-        config: result.output,
-        rules: before,
-      },
-      null,
-      2
-    ),
+    await protectDeviceBackup(secretStorage, result.output),
     { encoding: 'utf8', flag: 'wx', mode: 0o600 }
   );
   return id;
@@ -164,8 +157,13 @@ const writeDevice = async (
   expected: ParsedNatRule[],
   commands: string[]
 ) => {
+  const saveState = natSaveState(device.id);
   const result = await executeVerifiedRuleWrite(before, expected, {
-    backup: () => backupDevice(device, before),
+    backup: async () => {
+      const backupId = await backupDevice(device, before);
+      await saveState.mark();
+      return backupId;
+    },
     execute: async () => {
       await ensureConnected(device);
       // From here the cached snapshot may be wrong until the verification read replaces it.
@@ -177,8 +175,8 @@ const writeDevice = async (
       await ensureConnected(device);
       return sshManager.executeBatchCommands(device.id, ['save', 'y']);
     },
-    rollback: async (actual) => {
-      const restore = splitSaveCommands(usgParser.generateSyncToDeviceCommands(actual, before));
+    rollback: async (remove, previous) => {
+      const restore = splitSaveCommands(usgParser.generateSyncToDeviceCommands(remove, previous));
       if (!restore.length) return { success: true };
       await ensureConnected(device);
       deviceRuleSnapshots.invalidate(device.id);
@@ -187,6 +185,7 @@ const writeDevice = async (
   });
   // Device rules changed outside automation; its next observation must re-read devices.
   automationService.invalidateAppliedState();
+  if (result.status === 'verified' || result.status === 'failed') await saveState.clear();
   if (result.status === 'verified')
     await logger.success('规则下发', result.message, {
       deviceId: device.id,
@@ -293,6 +292,7 @@ export function registerRuleHandlers() {
       const preview = getRuleSyncPreview(deviceIdentity(device), deviceRules, localRules);
       if (!token || token !== preview.token)
         throw new Error('规则或设备已变化，请重新预览并确认实际差异');
+      await natSaveState(device.id).confirmPrevious(deviceRules);
       const commands = usgParser.generateSyncToDeviceCommands(deviceRules, localRules);
       if (!commands.length)
         return {
@@ -345,7 +345,20 @@ export function registerRuleHandlers() {
             message: '已修改 ' + rules.length + ' 条禁用规则的本地待下发配置，未向设备发送命令',
           };
         }
+        await natSaveState(device.id).confirmPrevious(before);
         const commands = usgParser.generateBatchUpdateIPCommands(enabled, newIP, before);
+        if (!commands.length) {
+          const local = await prisma.natRule.updateMany({
+            where: { id: { in: ruleIds }, deviceId, globalIp: { not: newIP } },
+            data: { globalIp: newIP },
+          });
+          return {
+            success: true,
+            status: 'verified',
+            updated: local.count,
+            message: '设备公网 IP 已一致，未下发命令。本地更新 ' + local.count + ' 条。',
+          };
+        }
         const result = await writeDevice(device, before, expected, commands);
         if (result.success) {
           try {

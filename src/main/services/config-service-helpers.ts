@@ -37,6 +37,12 @@ export const assertConfigType: (value: unknown) => asserts value is ConfigType =
 
 /** SSH 主机指纹只能由 SSH 首次信任流程写入，导入/恢复/重置都不得触碰。 */
 export const SSH_HOST_KEY_PREFIX = 'ssh-host:';
+export const NAT_SAVE_PENDING_PREFIX = 'nat-save-pending:';
+export const replaceableConfigFilter = {
+  NOT: [SSH_HOST_KEY_PREFIX, NAT_SAVE_PENDING_PREFIX].map((startsWith) => ({
+    key: { startsWith },
+  })),
+};
 export const isSshHostKeyConfig = (key: string): boolean => key.startsWith(SSH_HOST_KEY_PREFIX);
 
 const MASKED_EXPORT_PASSWORD = '***masked***';
@@ -118,6 +124,18 @@ export const mergeImportedConfig = (
     return incoming;
   if (!hasAuthPassword(existing) || existing.auth.pass === MASKED_EXPORT_PASSWORD) {
     throw new Error('导入文件不含邮件密码，请先重新录入邮件密码');
+  }
+  if (
+    typeof incoming.host !== 'string' ||
+    !incoming.host.trim() ||
+    typeof incoming.auth.user !== 'string' ||
+    !incoming.auth.user.trim() ||
+    incoming.auth.user !== existing.auth.user ||
+    ['host', 'port', 'secure', 'requireTLS', 'ignoreTLS'].some(
+      (key) => incoming[key] !== existing[key]
+    )
+  ) {
+    throw new Error('SMTP 服务器、账号或传输安全设置已变化，请重新录入邮件密码');
   }
   return { ...incoming, auth: { ...incoming.auth, pass: existing.auth.pass } };
 };

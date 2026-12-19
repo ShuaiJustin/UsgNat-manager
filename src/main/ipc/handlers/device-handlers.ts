@@ -1,7 +1,7 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
-import fs from 'fs';
+import fs from 'node:fs/promises';
 
-import { credentialManager } from '../../services/credential-manager';
+import { credentialManager, type Credential } from '../../services/credential-manager';
 import { logger } from '../../services/logger';
 import { prisma } from '../../services/prisma-client';
 import { deviceRuleSnapshots } from '../../services/device-rule-snapshots';
@@ -14,6 +14,7 @@ import {
   parseDeviceInput,
 } from './device-input';
 import {
+  requireSelection,
   assertSupportedAuthType,
   assertSupportedConnectionType,
   assertSupportedDeviceAccess,
@@ -33,6 +34,37 @@ type DirectConnectionPayload = {
   privateKey?: string;
   privateKeyPath?: string;
   passphrase?: string;
+};
+
+type CredentialInput = Omit<Credential, 'deviceId'>;
+const resolveInput = async (
+  event: IpcMainInvokeEvent,
+  input: CredentialInput,
+  reuseDeviceId?: string
+) => {
+  let privateKey: string | undefined;
+  if (input.authType === 'PrivateKey' && input.privateKeyPath) {
+    requireSelection(event.sender, input.privateKeyPath, false);
+    const handle = await fs.open(input.privateKeyPath, 'r');
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('私钥文件无效或超过 1 MB');
+      privateKey = await handle.readFile('utf8');
+      if (!privateKey.trim()) throw new Error('私钥文件为空');
+    } finally {
+      await handle.close();
+    }
+  }
+  return credentialManager.resolveInput(
+    {
+      authType: input.authType,
+      username: input.username,
+      password: input.password,
+      passphrase: input.passphrase,
+      privateKey,
+    },
+    reuseDeviceId
+  );
 };
 
 const guardedHandle = <Args extends unknown[], Result>(
@@ -62,11 +94,15 @@ export function registerDeviceHandlers() {
     });
   });
 
-  guardedHandle('device:create', async (_event, payload: unknown) => {
+  guardedHandle('device:create', async (event, payload: unknown, input?: CredentialInput) => {
     const device = parseDeviceInput(payload, false) as DeviceCreateInput;
     try {
-      const newDevice = await prisma.device.create({
-        data: device,
+      const credential = input ? await resolveInput(event, input) : undefined;
+      const newDevice = await prisma.$transaction(async (tx) => {
+        const created = await tx.device.create({ data: device });
+        if (credential)
+          await credentialManager.saveCredential({ ...credential, deviceId: created.id }, tx);
+        return created;
       });
       await logger.success('设备管理', `设备创建成功: ${device.name}`);
       return newDevice;
@@ -80,41 +116,52 @@ export function registerDeviceHandlers() {
     }
   });
 
-  guardedHandle('device:update', async (_event, id: string, payload: unknown) => {
-    const device = parseDeviceInput(payload, true);
-    return sshManager.withDeviceOperation(id, async () => {
-      try {
-        const existingDevice = await prisma.device.findUnique({ where: { id } });
-        if (!existingDevice) {
-          throw new Error('设备不存在');
+  guardedHandle(
+    'device:update',
+    async (event, id: string, payload: unknown, input?: CredentialInput) => {
+      const device = parseDeviceInput(payload, true);
+      return sshManager.withDeviceOperation(id, async () => {
+        try {
+          const existingDevice = await prisma.device.findUnique({ where: { id } });
+          if (!existingDevice) {
+            throw new Error('设备不存在');
+          }
+
+          const moved =
+            (device.host ?? existingDevice.host) !== existingDevice.host ||
+            (device.port ?? existingDevice.port) !== existingDevice.port;
+          const credential = input
+            ? await resolveInput(event, input, moved ? undefined : id)
+            : undefined;
+          if (moved && !credential && (await credentialManager.hasCredential(id)))
+            throw new Error('修改设备地址或端口后请重新录入凭据');
+          const updatedDevice = await prisma.$transaction(async (tx) => {
+            const updated = await tx.device.update({ where: { id }, data: device });
+            if (moved) await tx.config.deleteMany({ where: { key: 'ssh-host:' + id } });
+            if (credential)
+              await credentialManager.saveCredential({ ...credential, deviceId: id }, tx);
+            return updated;
+          });
+          if (moved || credential) {
+            deviceRuleSnapshots.invalidate(id);
+            await sshManager.disconnect(id);
+          }
+
+          const deviceName = device.name ?? existingDevice.name;
+
+          await logger.success('设备管理', `设备更新成功: ${deviceName}`);
+          return updatedDevice;
+        } catch (error) {
+          const errorMessage = getErrorMessage(error, '设备更新失败');
+          await logger.error('设备管理', '设备更新失败', {
+            error: errorMessage,
+            deviceId: id,
+          });
+          throw new Error(`设备更新失败: ${errorMessage}`);
         }
-
-        const updatedDevice = await prisma.device.update({
-          where: { id },
-          data: device,
-        });
-        if (
-          updatedDevice.host !== existingDevice.host ||
-          updatedDevice.port !== existingDevice.port
-        ) {
-          await sshManager.disconnect(id);
-          await prisma.config.deleteMany({ where: { key: `ssh-host:${id}` } });
-        }
-
-        const deviceName = device.name ?? existingDevice.name;
-
-        await logger.success('设备管理', `设备更新成功: ${deviceName}`);
-        return updatedDevice;
-      } catch (error) {
-        const errorMessage = getErrorMessage(error, '设备更新失败');
-        await logger.error('设备管理', '设备更新失败', {
-          error: errorMessage,
-          deviceId: id,
-        });
-        throw new Error(`设备更新失败: ${errorMessage}`);
-      }
-    });
-  });
+      });
+    }
+  );
 
   guardedHandle('device:delete', async (_event, id: string) =>
     sshManager.withDeviceOperation(id, async () => {
@@ -207,7 +254,7 @@ export function registerDeviceHandlers() {
     sshManager.withDeviceOperation(id, () => sshManager.replaceHostKey(id, fingerprint))
   );
 
-  guardedHandle('device:testDirectConnection', async (_event, config: DirectConnectionPayload) => {
+  guardedHandle('device:testDirectConnection', async (event, config: DirectConnectionPayload) => {
     try {
       assertValidDeviceHost(config.host);
       assertValidDevicePort(config.port);
@@ -216,22 +263,23 @@ export function registerDeviceHandlers() {
       assertSupportedConnectionType(config.connectionType);
       assertSupportedAuthType(config.authType);
 
-      let privateKey = config.privateKey;
-      if (!privateKey && config.privateKeyPath) {
-        privateKey = fs.readFileSync(config.privateKeyPath, 'utf-8');
-      }
-
+      const saved = config.deviceId
+        ? await prisma.device.findUnique({ where: { id: config.deviceId } })
+        : null;
+      const sameTarget = saved?.host === config.host && saved.port === config.port;
+      const credential = await resolveInput(
+        event,
+        { ...config, authType: (config.authType || 'Password') as Credential['authType'] },
+        sameTarget ? saved?.id : undefined
+      );
       const result = await sshManager.testConnection(
         {
           host: config.host,
           port: config.port,
-          username: config.username || 'admin',
-          password: config.password,
-          privateKey,
-          passphrase: config.passphrase,
+          ...credential,
           timeout: 20000,
         },
-        config.deviceId
+        sameTarget ? config.deviceId : undefined
       );
 
       if (result.success) {

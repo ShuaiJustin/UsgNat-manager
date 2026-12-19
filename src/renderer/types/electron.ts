@@ -13,7 +13,14 @@ type IpcResult = {
 
 type DeviceDraft = Partial<Device>;
 type RuleDraft = Partial<NatRule>;
-type CredentialDraft = Partial<Credential>;
+type CredentialDraft = {
+  authType: 'Password' | 'PrivateKey';
+  username?: string;
+  password?: string;
+  privateKey?: string;
+  privateKeyPath?: string;
+  passphrase?: string;
+};
 
 type DirectConnectionConfig = {
   deviceId?: string;
@@ -28,7 +35,6 @@ type DirectConnectionConfig = {
   certificatePath?: string;
   certificate?: string;
   passphrase?: string;
-  mfaType?: Credential['mfaType'];
 };
 
 type RuleBatchUpdatePayload = RuleDraft & UnknownRecord;
@@ -164,8 +170,8 @@ export interface ElectronAPI {
   device: {
     getAll: () => Promise<Device[]>;
     getById: (id: string) => Promise<Device>;
-    create: (device: DeviceDraft) => Promise<Device>;
-    update: (id: string, device: DeviceDraft) => Promise<Device>;
+    create: (device: DeviceDraft, credential?: CredentialDraft) => Promise<Device>;
+    update: (id: string, device: DeviceDraft, credential?: CredentialDraft) => Promise<Device>;
     delete: (id: string) => Promise<void>;
     testConnection: (id: string) => Promise<ConnectionTestResult>;
     testDirectConnection: (config: DirectConnectionConfig) => Promise<ConnectionTestResult>;
@@ -233,7 +239,7 @@ export interface ElectronAPI {
   };
   credential: {
     save: (deviceId: string, credential: CredentialDraft) => Promise<void>;
-    get: (deviceId: string) => Promise<Credential>;
+    get: (deviceId: string) => Promise<Credential | null>;
     delete: (deviceId: string) => Promise<void>;
   };
   log: {
@@ -277,6 +283,7 @@ export interface ElectronAPI {
     reset: () => Promise<{ success: boolean }>;
   };
   backup: {
+    exportDeviceConfig: () => Promise<boolean>;
     create: (description?: string) => Promise<BackupEntry>;
     restore: (filePath: string) => Promise<IpcResult>;
     list: () => Promise<BackupEntry[]>;

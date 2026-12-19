@@ -18,6 +18,12 @@ function handlersFixture() {
     },
     '../../services/credential-manager': {
       credentialManager: {
+        getCredential: async () => ({
+          authType: 'PrivateKey',
+          username: 'test',
+          privateKey: 'mock',
+          passphrase: 'mock',
+        }),
         saveCredential: async () => {
           writes++;
         },
@@ -70,7 +76,7 @@ test('maintenance blocks credential save and delete before any persistent mutati
 });
 
 test('credential operations stay registered through logging so maintenance waits for completion', async () => {
-  for (const channel of ['credential:save', 'credential:delete', 'log:cleanup']) {
+  for (const channel of ['credential:save', 'credential:delete']) {
     const f = handlersFixture();
     const operation = f.handlers.get(channel)!(null, 'device', {});
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -87,4 +93,16 @@ test('credential operations stay registered through logging so maintenance waits
     await waiting;
     assert.equal(idle, true);
   }
+});
+
+test('credential metadata never returns authentication material and cleanup has no second log', async () => {
+  const f = handlersFixture();
+  const c = await f.handlers.get('credential:get')!(null, 'device');
+  assert.equal(c.hasPrivateKey, true);
+  assert.equal(c.hasPassphrase, true);
+  for (const key of ['privateKey', 'passphrase', 'password', 'secretRef', 'certificate'])
+    assert.equal(key in c, false);
+  const result = await f.handlers.get('log:cleanup')!(null, 0);
+  assert.equal(result.success, true);
+  assert.equal(f.getWrites(), 1);
 });
