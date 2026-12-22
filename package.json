@@ -1,6 +1,6 @@
 {
   "name": "usg-nat-manager",
-  "version": "1.1.17",
+  "version": "1.1.18",
   "description": "华为USG防火墙NAT管理软件",
   "main": "dist/main/main.js",
   "author": "Crystal",
@@ -72,7 +72,6 @@
     "postcss": "^8.4.32",
     "prettier": "^3.6.2",
     "prisma": "^5.7.1",
-    "rcedit": "^4.0.1",
     "tailwindcss": "^3.3.6",
     "typescript": "^5.3.3",
     "vite": "^7.3.8",
@@ -81,12 +80,13 @@
   "build": {
     "appId": "com.crystal.usg-nat-manager",
     "productName": "华为USG防火墙NAT管理软件",
-    "afterPack": "scripts/build/after-pack-win.cjs",
+    "beforePack": "scripts/build/stage-prisma.cjs",
     "npmRebuild": false,
     "asar": true,
     "electronDist": "node_modules/electron/dist",
     "asarUnpack": [
       "**/*.node",
+      "dist/prisma-client/*.js",
       "**/node_modules/.prisma/**/*",
       "**/node_modules/@prisma/engines/**/*"
     ],
@@ -104,6 +104,7 @@
     ],
     "files": [
       "dist/**/*",
+      "!dist/prisma-client/**/*",
       "resources/**/*",
       "!**/Thumbs.db",
       "package.json",
@@ -114,7 +115,17 @@
         "from": "node_modules/.prisma",
         "to": "node_modules/.prisma",
         "filter": [
-          "**/*"
+          "**/*",
+          "!client/index.js",
+          "!client/edge.js"
+        ]
+      },
+      {
+        "from": "dist/prisma-client",
+        "to": "node_modules/.prisma/client",
+        "filter": [
+          "index.js",
+          "edge.js"
         ]
       },
       {
@@ -148,7 +159,7 @@
       "executableName": "USG-NAT-Manager",
       "icon": "resources/icons/icon.ico",
       "requestedExecutionLevel": "asInvoker",
-      "signAndEditExecutable": false,
+      "signExecutable": false,
       "verifyUpdateCodeSignature": false
     },
     "nsis": {

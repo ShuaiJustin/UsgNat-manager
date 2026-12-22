@@ -75,6 +75,8 @@ const toParsedRule = (rule: NatRule): ParsedNatRule => ({
   description: rule.description ?? undefined,
 });
 const deviceIdentity = (device: Device) => JSON.stringify([device.id, device.host, device.port]);
+const getLocalRules = (deviceId: string) =>
+  prisma.natRule.findMany({ where: { deviceId }, orderBy: { createdAt: 'desc' } });
 const guardedHandle = <Args extends unknown[], Result>(
   channel: string,
   action: (event: IpcMainInvokeEvent, ...args: Args) => Promise<Result>
@@ -117,17 +119,57 @@ const readDeviceRules = async (device: Device): Promise<ParsedNatRule[]> => {
 };
 const withDevice = async <T>(
   deviceId: string,
-  action: (device: Device) => Promise<T>
+  action: (device: Device) => Promise<T>,
+  waitMs = 0
 ): Promise<T> =>
-  sshManager.withDeviceOperation(deviceId, async () => {
-    const device = await prisma.device.findUnique({ where: { id: deviceId } });
-    if (!device) throw new Error('设备不存在');
-    try {
-      return await action(device);
-    } finally {
-      await sshManager.disconnect(deviceId);
-    }
-  });
+  sshManager.withDeviceOperation(
+    deviceId,
+    async () => {
+      const device = await prisma.device.findUnique({ where: { id: deviceId } });
+      if (!device) throw new Error('设备不存在');
+      try {
+        return await action(device);
+      } finally {
+        await sshManager.disconnect(deviceId);
+      }
+    },
+    waitMs
+  );
+const compareDevice = (deviceId: string, request: { refresh: boolean }) =>
+  withDevice(
+    deviceId,
+    async (device) => {
+      if (mandatoryUpdateBusinessGate.isBlocked()) throw new Error('业务操作暂时停止，请稍后重试');
+      // Resolve the target and cache under the lock: a preceding write may have replaced either.
+      const cached = request.refresh
+        ? undefined
+        : deviceRuleSnapshots.getFresh(deviceId, deviceIdentity(device));
+      if (cached) {
+        // A forced refresh arriving during the local query must still read the firewall.
+        comparisons.delete(deviceId);
+      } else {
+        deviceRuleSnapshots.invalidate(deviceId);
+      }
+      const rules = cached?.rules ?? (await readDeviceRules(device));
+      const readAt = cached?.readAt ?? Date.now();
+      // An automation run may have changed local IPs while this comparison was waiting.
+      const localRules = await getLocalRules(deviceId);
+      return {
+        localRules,
+        readAt: new Date(readAt).toISOString(),
+        ...compareLocalWithDevice(
+          rules,
+          localRules.map((rule) => ({ ...toParsedRule(rule), id: rule.id }))
+        ),
+      };
+    },
+    15000
+  );
+const comparisons = new Map<
+  string,
+  { request: { refresh: boolean }; task: ReturnType<typeof compareDevice> }
+>();
+
 const backupDevice = async (device: Device, before: ParsedNatRule[]): Promise<string> => {
   await ensureConnected(device);
   const result = await sshManager.executeCommand(device.id, 'display current-configuration');
@@ -234,9 +276,7 @@ const batchPlan = async (device: Device, ruleIds: string[], newIP: string) => {
 };
 
 export function registerRuleHandlers() {
-  ipcMain.handle('rule:getAll', async (_event, deviceId: string) =>
-    prisma.natRule.findMany({ where: { deviceId }, orderBy: { createdAt: 'desc' } })
-  );
+  ipcMain.handle('rule:getAll', async (_event, deviceId: string) => getLocalRules(deviceId));
   ipcMain.handle('rule:getTotalCount', async () => prisma.natRule.count());
 
   guardedHandle('rule:syncFromDevice', async (_event, deviceId: string) =>
@@ -251,28 +291,19 @@ export function registerRuleHandlers() {
   );
   // Read-only: compares the saved rules with the device without changing either side.
   guardedHandle('rule:compareWithDevice', async (_event, deviceId: string, refresh?: boolean) => {
-    const compare = async (rules: ParsedNatRule[], readAt: number) => {
-      const localRules = (await prisma.natRule.findMany({ where: { deviceId } })).map((rule) => ({
-        ...toParsedRule(rule),
-        id: rule.id,
-      }));
-      return {
-        readAt: new Date(readAt).toISOString(),
-        ...compareLocalWithDevice(rules, localRules),
-      };
-    };
-    const device = await prisma.device.findUnique({ where: { id: deviceId } });
-    if (!device) throw new Error('设备不存在');
-    const cached = refresh
-      ? undefined
-      : deviceRuleSnapshots.getFresh(deviceId, deviceIdentity(device));
-    if (cached) return compare(cached.rules, cached.readAt);
-    // A failed read must not leave an older snapshot that a later call would report as current.
-    deviceRuleSnapshots.invalidate(deviceId);
-    return withDevice(deviceId, async (current) => {
-      const rules = await readDeviceRules(current);
-      return compare(rules, Date.now());
-    });
+    const pending = comparisons.get(deviceId);
+    if (pending) {
+      if (refresh) pending.request.refresh = true;
+      return pending.task;
+    }
+    const request = { refresh: Boolean(refresh) };
+    const task = compareDevice(deviceId, request);
+    comparisons.set(deviceId, { request, task });
+    try {
+      return await task;
+    } finally {
+      if (comparisons.get(deviceId)?.task === task) comparisons.delete(deviceId);
+    }
   });
   guardedHandle('rule:previewSync', async (_event, deviceId: string) =>
     withDevice(deviceId, async (device) => {

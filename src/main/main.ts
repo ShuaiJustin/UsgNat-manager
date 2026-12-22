@@ -236,6 +236,14 @@ const runDataChange = async <T>(
 
 const gotTheLock = app.requestSingleInstanceLock();
 app.disableHardwareAcceleration();
+// Server 2016 / Windows 10 1607 and remote desktops render the UI in software.
+if (
+  process.platform === 'win32' &&
+  (/^10\.0\.14393(?:\.|$)/.test(process.getSystemVersion()) ||
+    /^RDP-/i.test(process.env.SESSIONNAME ?? ''))
+) {
+  app.commandLine.appendSwitch('force-prefers-reduced-motion');
+}
 
 if (!gotTheLock) {
   app.quit();

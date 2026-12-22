@@ -35,7 +35,9 @@ const formatReadTime = (iso?: string) =>
   iso ? new Date(iso).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '';
 
 const getErrorMessage = (error: unknown, fallback: string): string =>
-  error instanceof Error ? error.message : fallback;
+  error instanceof Error
+    ? error.message.replace(/^Error invoking remote method 'rule:[^']+': (?:Error: )?/, '')
+    : fallback;
 
 const renderDiff = (preview: {
   added: string[];
@@ -96,19 +98,6 @@ const Rules: React.FC = () => {
 
   const activeDeviceId = resolveActiveRuleDeviceId(devices, selectedDeviceId);
 
-  const { data: rules, isLoading } = useQuery<NatRule[]>({
-    queryKey: ['rules', activeDeviceId],
-    queryFn: async () => {
-      const api = window.electronAPI;
-      if (!api?.rule?.getAll) {
-        throw new Error('rule API 未就绪');
-      }
-      return api.rule.getAll(activeDeviceId);
-    },
-    enabled: !!activeDeviceId && typeof window.electronAPI?.rule?.getAll === 'function',
-    retry: 2,
-  });
-
   const forceDeviceRead = useRef(false);
   // The device is the reference: saved rules are compared with a recent device read. Reusing
   // the read for two minutes keeps local edits from logging in to the firewall every time.
@@ -119,6 +108,7 @@ const Rules: React.FC = () => {
     refetch: refetchComparison,
   } = useQuery<RuleComparison>({
     queryKey: ['rules', 'compare', activeDeviceId],
+    staleTime: 0,
     queryFn: () => {
       // "Re-read device" asks for one forced read; every other refetch may reuse the snapshot.
       const refresh = forceDeviceRead.current;
@@ -128,6 +118,19 @@ const Rules: React.FC = () => {
     enabled: !!activeDeviceId && typeof window.electronAPI?.rule?.compareWithDevice === 'function',
     retry: false,
   });
+
+  // Show local data while first connecting or offline. Only label the exact rows compared.
+  const { data: savedRules, isLoading } = useQuery<NatRule[]>({
+    queryKey: ['rules', activeDeviceId],
+    queryFn: () => window.electronAPI.rule.getAll(activeDeviceId),
+    enabled:
+      !!activeDeviceId &&
+      (!comparison || !!compareError) &&
+      typeof window.electronAPI?.rule?.getAll === 'function',
+    staleTime: 0,
+    retry: 2,
+  });
+  const rules = comparison && !compareError ? comparison.localRules : savedRules;
 
   const rereadDevice = async () => {
     forceDeviceRead.current = true;
@@ -285,8 +288,8 @@ const Rules: React.FC = () => {
     },
   ];
 
-  // After a failed re-read the last comparison is stale; show no states rather than old ones.
-  const liveComparison = compareError ? undefined : comparison;
+  // Do not show stale sync labels during a new read or after a failed read.
+  const liveComparison = compareError || comparing ? undefined : comparison;
   const deviceOnlyRows: RuleRow[] = (liveComparison?.deviceOnly ?? []).map((rule) => ({
     ...rule,
     id: `device-only:${rule.ruleName}:${rule.protocol}:${rule.globalIp}:${rule.globalPort}`,
@@ -527,8 +530,8 @@ const Rules: React.FC = () => {
       <Card>
         <Space direction="vertical" size="middle" style={{ width: '100%' }}>
           {activeDeviceId &&
-            (comparing && !comparison ? (
-              <Alert type="info" showIcon message="正在读取设备上的规则…" />
+            (comparing ? (
+              <Alert type="info" showIcon message="正在比对设备规则，设备忙时会自动等待…" />
             ) : compareError ? (
               <Alert
                 type="warning"
@@ -774,7 +777,7 @@ const Rules: React.FC = () => {
             }}
             columns={columns}
             dataSource={filteredRules}
-            loading={isLoading}
+            loading={isLoading && !rules}
             rowKey="id"
             rowClassName={(record) => (isPendingState(record.syncState) ? 'rule-row-pending' : '')}
             pagination={createTablePagination(10, '条')}

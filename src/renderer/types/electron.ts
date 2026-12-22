@@ -47,6 +47,7 @@ export type RuleSyncState =
   | 'localDisabled';
 
 export type RuleComparison = {
+  localRules: NatRule[];
   readAt: string;
   states: Record<string, RuleSyncState>;
   deviceOnly: Pick<

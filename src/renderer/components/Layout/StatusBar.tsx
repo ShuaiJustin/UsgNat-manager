@@ -14,7 +14,14 @@ const StatusBar: React.FC = () => {
   const { t } = useTranslation();
   const { currentIP, isMonitoring, setCurrentIP, setMonitoring } = useMonitorStore();
 
-  const { data: ip, isPending: ipPending } = useQuery({
+  const { data: status, isError: statusError } = useQuery({
+    queryKey: ['monitor', 'status'],
+    queryFn: () => window.electronAPI.monitor.getStatus(),
+    refetchInterval: 5000,
+    retry: false,
+  });
+
+  const { data: ip, isFetching: ipPending } = useQuery({
     queryKey: ['currentIP'],
     queryFn: async () => {
       const api = window.electronAPI;
@@ -24,14 +31,10 @@ const StatusBar: React.FC = () => {
       return api.monitor.getCurrentIP();
     },
     refetchInterval: 60000,
-    enabled: typeof window.electronAPI?.monitor?.getCurrentIP === 'function',
-    retry: false,
-  });
-
-  const { data: status, isError: statusError } = useQuery({
-    queryKey: ['monitor', 'status'],
-    queryFn: () => window.electronAPI.monitor.getStatus(),
-    refetchInterval: 5000,
+    enabled:
+      !statusError &&
+      status?.isRunning === false &&
+      typeof window.electronAPI?.monitor?.getCurrentIP === 'function',
     retry: false,
   });
 
@@ -49,10 +52,12 @@ const StatusBar: React.FC = () => {
     retry: 2,
   });
 
+  const running = !statusError && Boolean(status?.isRunning);
+  const address = statusError ? '' : running ? status?.currentIP || '' : ip || '';
   useEffect(() => {
-    setMonitoring(!statusError && Boolean(status?.isRunning));
-    setCurrentIP(statusError ? '' : status?.isRunning ? status.currentIP || '' : ip || '');
-  }, [ip, status, statusError, setCurrentIP, setMonitoring]);
+    setMonitoring(running);
+    setCurrentIP(address);
+  }, [running, address, setCurrentIP, setMonitoring]);
 
   const onlineDevices = devices?.filter((device) => device.online).length || 0;
   const totalDevices = devices?.length || 0;

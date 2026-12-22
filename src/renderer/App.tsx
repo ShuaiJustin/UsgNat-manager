@@ -24,6 +24,7 @@ const Rules = lazy(() => import('./pages/Rules'));
 const Automation = lazy(() => import('./pages/Automation'));
 const Logs = lazy(() => import('./pages/Logs'));
 const Settings = lazy(() => import('./pages/Settings'));
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
@@ -37,7 +38,8 @@ const queryClient = new QueryClient({
 function App() {
   const language = useAppStore((state) => state.language);
   const initializeFromConfig = useAppStore((state) => state.initializeFromConfig);
-  const { startMonitor, stopMonitor } = useMonitorStore();
+  const startMonitor = useMonitorStore((state) => state.startMonitor);
+  const stopMonitor = useMonitorStore((state) => state.stopMonitor);
   const { i18n } = useTranslation();
 
   useEffect(() => {
@@ -62,22 +64,13 @@ function App() {
             });
           }
         }
-
-        if (api?.monitor?.getStatus) {
-          const status = await api.monitor.getStatus();
-          if (status?.isRunning) {
-            startMonitor();
-          } else {
-            stopMonitor();
-          }
-        }
       } catch (error) {
         console.error('加载配置失败:', error);
       }
     };
 
     void loadConfig();
-  }, [initializeFromConfig, startMonitor, stopMonitor]);
+  }, [initializeFromConfig]);
 
   useEffect(() => {
     const api = window.electronAPI;
@@ -129,6 +122,7 @@ function App() {
         algorithm: theme.defaultAlgorithm,
         token: {
           colorPrimary: '#d33f2f',
+          motion: !reducedMotion,
           borderRadius: 6,
           fontSize: 14,
         },

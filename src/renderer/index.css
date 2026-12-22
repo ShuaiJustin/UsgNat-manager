@@ -151,3 +151,18 @@ body {
 .rule-row-pending > td {
   background: #fffbe6;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .title-bar-icon {
+    backdrop-filter: none;
+  }
+
+  .title-bar-button,
+  .title-bar-button svg {
+    transition: none;
+  }
+
+  .ant-badge-status-processing::after {
+    animation: none !important;
+  }
+}

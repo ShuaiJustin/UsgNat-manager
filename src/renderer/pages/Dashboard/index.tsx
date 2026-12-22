@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { App, Button, Card, Col, Modal, Row, Select, Space, Statistic, Tag, Timeline } from 'antd';
 import {
   CloudOutlined,
@@ -32,27 +32,11 @@ const getErrorMessage = (error: unknown, fallback: string): string =>
 const Dashboard: React.FC = () => {
   const { t } = useTranslation();
   const { message } = App.useApp();
-  const { currentIP, isMonitoring, startMonitor, stopMonitor, setCurrentIP, setMonitoring } =
-    useMonitorStore();
+  const { currentIP, isMonitoring, startMonitor, stopMonitor } = useMonitorStore();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [syncModalVisible, setSyncModalVisible] = useState(false);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>();
-
-  useEffect(() => {
-    void (async () => {
-      try {
-        const api = window.electronAPI;
-        if (api?.monitor?.getStatus) {
-          const status = await api.monitor.getStatus();
-          setMonitoring(status.isRunning || false);
-          setCurrentIP(status.currentIP || '');
-        }
-      } catch (error) {
-        console.error('获取监控状态失败:', error);
-      }
-    })();
-  }, [setCurrentIP, setMonitoring]);
 
   const { data: devices } = useQuery<Device[]>({
     queryKey: ['devices'],

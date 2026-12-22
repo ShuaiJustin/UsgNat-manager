@@ -88,18 +88,38 @@ export class SSHManager extends EventEmitter {
   private connections: Map<string, Client> = new Map();
   private connectionStatus: Map<string, boolean> = new Map();
   private connectionConfigs: Map<string, SSHConfig> = new Map();
-  private disconnectingDevices: Set<string> = new Set();
-  private deviceOperations = new Set<string>();
+  private expectedDisconnects = new WeakSet<Client>();
+  private deviceOperations = new Map<string, Set<() => void>>();
   isDeviceBusy(deviceId: string): boolean {
     return this.deviceOperations.has(deviceId);
   }
-  async withDeviceOperation<T>(deviceId: string, action: () => Promise<T>): Promise<T> {
-    if (this.deviceOperations.has(deviceId)) throw new Error('设备任务正在进行，请等待完成后重试');
-    this.deviceOperations.add(deviceId);
+  async withDeviceOperation<T>(deviceId: string, action: () => Promise<T>, waitMs = 0): Promise<T> {
+    // Only passive reads opt into waiting. Never queue a write or replay a command.
+    const deadline = Date.now() + waitMs;
+    while (this.deviceOperations.has(deviceId)) {
+      if (!waitMs) throw new Error('设备任务正在进行，请等待完成后重试');
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('设备仍在执行其他任务，请稍后重试比对');
+      const current = this.deviceOperations.get(deviceId)!;
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          current.delete(wake);
+          reject(new Error('设备仍在执行其他任务，请稍后重试比对'));
+        }, remaining);
+        current.add(wake);
+      });
+    }
+    const waiting = new Set<() => void>();
+    this.deviceOperations.set(deviceId, waiting);
     try {
       return await action();
     } finally {
       this.deviceOperations.delete(deviceId);
+      for (const wake of waiting) wake();
     }
   }
   private pendingHostKeys = new Map<string, HostKeyChallenge>();
@@ -286,11 +306,14 @@ export class SSHManager extends EventEmitter {
     return new Promise((resolve) => {
       const client = new Client();
       const startTime = Date.now();
-      let connected = false;
+      let settled = false;
+      let disconnectReported = false;
       let hostKey: SSHConnectionResult['hostKey'];
 
       const timeout = setTimeout(() => {
-        if (!connected) {
+        if (!settled) {
+          settled = true;
+          this.expectedDisconnects.add(client);
           client.end();
           resolve({
             success: false,
@@ -301,9 +324,11 @@ export class SSHManager extends EventEmitter {
 
       client
         .on('ready', () => {
-          connected = true;
+          if (settled) return;
+          settled = true;
           clearTimeout(timeout);
           if (keep && !keep()) {
+            this.expectedDisconnects.add(client);
             client.end();
             resolve({ success: false, message: '操作已结束，放弃本次重新连接' });
             return;
@@ -324,13 +349,17 @@ export class SSHManager extends EventEmitter {
         .on('error', (err) => {
           // A rejected login will not succeed on retry; forgetting it stops automatic re-logins
           // from counting against the device's failed-login lockout.
-          if ((err as Error & { level?: string }).level === 'client-authentication')
+          const current = this.connections.get(deviceId);
+          if (
+            (!current || current === client) &&
+            (err as Error & { level?: string }).level === 'client-authentication'
+          )
             this.connectionConfigs.delete(deviceId);
-          if (!connected) {
+          if (!settled) {
             // 连接阶段的错误
-            connected = true;
+            settled = true;
             clearTimeout(timeout);
-            this.connectionStatus.set(deviceId, false);
+            if (!current) this.connectionStatus.set(deviceId, false);
 
             resolve({
               success: false,
@@ -341,10 +370,12 @@ export class SSHManager extends EventEmitter {
               hostKey,
             });
           }
-          // 无论如何都发出error事件，用于日志记录
-          if (!this.shouldSuppressSshError(deviceId, err)) {
-            this.emit('error', deviceId, err);
+          // ssh2 can report both a server disconnect and ECONNRESET for one socket.
+          if (isBenignSshDisconnectError(err)) {
+            if (this.expectedDisconnects.has(client) || disconnectReported) return;
+            disconnectReported = true;
           }
+          this.emit('error', deviceId, err);
         })
         .on('end', () => {
           if (this.connections.get(deviceId) === client) {
@@ -353,6 +384,11 @@ export class SSHManager extends EventEmitter {
           }
         })
         .on('close', () => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timeout);
+            resolve({ success: false, message: 'SSH 登录完成前连接已关闭' });
+          }
           const isCurrentConnection = this.connections.get(deviceId) === client;
           if (isCurrentConnection) {
             this.connections.delete(deviceId);
@@ -360,7 +396,6 @@ export class SSHManager extends EventEmitter {
           } else if (!this.connections.has(deviceId)) {
             this.connectionStatus.set(deviceId, false);
           }
-          this.disconnectingDevices.delete(deviceId);
           if (isCurrentConnection || !this.connections.has(deviceId)) {
             this.emit('disconnected', deviceId);
           }
@@ -389,7 +424,7 @@ export class SSHManager extends EventEmitter {
     // an explicit disconnect never log in again on their own.
     this.connectionConfigs.delete(deviceId);
     if (client) {
-      this.disconnectingDevices.add(deviceId);
+      this.expectedDisconnects.add(client);
       client.end();
       this.connections.delete(deviceId);
       this.connectionStatus.set(deviceId, false);
@@ -410,10 +445,6 @@ export class SSHManager extends EventEmitter {
     } catch {
       return undefined;
     }
-  }
-
-  private shouldSuppressSshError(deviceId: string, err: Error): boolean {
-    return this.disconnectingDevices.has(deviceId) && isBenignSshDisconnectError(err);
   }
 
   /**
@@ -438,6 +469,7 @@ export class SSHManager extends EventEmitter {
       let output = '';
       let commandExecuted = false;
       let activeStream: { end: () => void; close?: () => void } | null = null;
+      let activeClient = client;
       // Progress markers for a timeout message that says where the read stalled without
       // echoing device output (which may contain configuration secrets) into logs.
       let stage: CommandStage = 'opening';
@@ -466,11 +498,11 @@ export class SSHManager extends EventEmitter {
           streamCloseFallbackTimer = setTimeout(() => {
             resolvePendingResult(result);
           }, 1500);
+          this.expectedDisconnects.add(activeClient);
           activeStream?.end();
           // end() only sends EOF; VRP may keep the channel (and its VTY) open until the client
           // closes it, which then blocks the next shell on this connection.
           activeStream?.close?.();
-          this.disconnectingDevices.add(deviceId);
           return;
         }
 
@@ -572,9 +604,14 @@ export class SSHManager extends EventEmitter {
           let pagingDisabled = false;
           let commandSent = false;
           let completed = false;
+          let lastLine = '';
 
           stream
             .on('close', () => {
+              if (pendingResult) {
+                resolvePendingResult(pendingResult);
+                return;
+              }
               resolvePendingResult({
                 ...getSingleCommandCloseResult(commandSent && completed, output),
                 output: this.cleanOutput(output),
@@ -590,6 +627,7 @@ export class SSHManager extends EventEmitter {
               }
             })
             .on('data', (data: Buffer) => {
+              if (commandExecuted || waitingForStreamClose) return;
               const text = data.toString();
               output += text;
               receivedBytes += data.length;
@@ -615,20 +653,22 @@ export class SSHManager extends EventEmitter {
                 return;
               }
 
-              if (commandSent && isPagerPromptPending(output)) {
-                output = stripPagerArtifacts(output);
+              if (!commandSent) return;
+              // Detect split prompts without rescanning the whole configuration on every packet.
+              // Keep the original response intact until the final prompt, then clean it once.
+              const tail = lastLine + text;
+              lastLine = tail.slice(tail.lastIndexOf('\n') + 1);
+              if (isPagerPromptPending(tail)) {
+                lastLine = stripPagerArtifacts(lastLine);
                 pagerPages += 1;
                 stream.write(' ');
                 return;
               }
-              if (commandSent) output = stripPagerArtifacts(output);
 
               // A redrawn prompt can arrive before the echo; only the echoed command starts a read.
-              if (
-                commandSent &&
-                isDevicePromptReady(output) &&
-                output.includes(command.slice(0, 20))
-              ) {
+              if (isDevicePromptReady(stripPagerArtifacts(tail))) {
+                output = stripPagerArtifacts(output);
+                if (!isDevicePromptReady(output) || !output.includes(command.slice(0, 20))) return;
                 completed = true;
                 const commandError = getDeviceCommandError(output);
                 finish({
@@ -645,6 +685,8 @@ export class SSHManager extends EventEmitter {
             });
         });
       const tryOpenShell = (target: Client, attempt: number) => {
+        activeClient = target;
+        this.expectedDisconnects.delete(target);
         try {
           openShell(target, attempt);
         } catch (error) {
@@ -821,9 +863,12 @@ export class SSHManager extends EventEmitter {
       const openBatchShell = () => {
         shellOpenAttempt++;
         const attempt = shellOpenAttempt;
+        const target = activeClient;
+        if (!target) return;
+        this.expectedDisconnects.delete(target);
 
         try {
-          activeClient?.shell((err, stream) => {
+          target.shell((err, stream) => {
             if (attempt !== shellOpenAttempt || commandExecuted) {
               stream?.end();
               stream?.close();
@@ -847,6 +892,11 @@ export class SSHManager extends EventEmitter {
               return;
             }
 
+            const closeChannel = () => {
+              this.expectedDisconnects.add(target);
+              stream.end();
+              stream.close();
+            };
             const sendNextCommand = (): boolean => {
               if (currentCommandIndex >= commands.length) {
                 return false;
@@ -937,6 +987,7 @@ export class SSHManager extends EventEmitter {
                 }
               })
               .on('data', (data: Buffer) => {
+                if (commandExecuted) return;
                 const text = data.toString();
                 output += text;
                 if (activeCommand) {
@@ -949,8 +1000,7 @@ export class SSHManager extends EventEmitter {
                   if (isHrpStandbyPrompt(output)) {
                     clearBatchTimers();
                     commandExecuted = true;
-                    stream.end();
-                    stream.close();
+                    closeChannel();
                     resolve({
                       success: false,
                       output: this.cleanOutput(output),
@@ -982,8 +1032,7 @@ export class SSHManager extends EventEmitter {
                   if (isHrpStandbyPrompt(output)) {
                     clearBatchTimers();
                     commandExecuted = true;
-                    stream.end();
-                    stream.close();
+                    closeChannel();
                     resolve({
                       success: false,
                       output: this.cleanOutput(output),
@@ -1005,8 +1054,7 @@ export class SSHManager extends EventEmitter {
                   if (activeCommandError || unexpectedConfirmation) {
                     clearBatchTimers();
                     commandExecuted = true;
-                    stream.end();
-                    stream.close();
+                    closeChannel();
                     resolve({
                       success: false,
                       output: this.cleanOutput(output),
@@ -1048,8 +1096,7 @@ export class SSHManager extends EventEmitter {
                       if (!commandExecuted) {
                         clearBatchTimers();
                         commandExecuted = true;
-                        stream.end();
-                        stream.close();
+                        closeChannel();
                         const commandError = getDeviceCommandError(output);
                         resolve({
                           success: commandError === null,

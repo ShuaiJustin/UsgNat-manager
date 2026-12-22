@@ -20,6 +20,15 @@ import { formatLogDetails } from '@/utils/logDetailsFormatter';
 import { createTablePagination } from '@/utils/tablePagination';
 
 const { RangePicker } = DatePicker;
+const logTime = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
 
 type LogLevelFilter = 'all' | Log['level'];
 
@@ -116,15 +125,7 @@ const Logs: React.FC = () => {
           return '-';
         }
 
-        return parsedDate.toLocaleString('zh-CN', {
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit',
-          hour: '2-digit',
-          minute: '2-digit',
-          second: '2-digit',
-          hour12: false,
-        });
+        return logTime.format(parsedDate);
       },
     },
     {
