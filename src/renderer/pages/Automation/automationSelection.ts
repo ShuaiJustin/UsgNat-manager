@@ -4,6 +4,42 @@ export type ManagedSelection = {
   managedRuleScope?: 'all' | 'selected';
 };
 
+type RuleScopeCandidate = {
+  selectedDevices: string[];
+  managedRuleIds: string[];
+  managedRuleScope: 'all' | 'selected';
+};
+
+// Older builds stored every currently visible rule as an explicit list even when the user
+// intended the default "all enabled rules" scope. Convert that exact case to the dynamic scope
+// so newly added rules are included without another manual selection.
+export const normalizeManagedRuleScope = ({
+  selectedDevices,
+  managedRuleIds,
+  managedRuleScope,
+  enabledRules,
+}: RuleScopeCandidate & {
+  enabledRules: { id: string; deviceId: string }[];
+}): RuleScopeCandidate => {
+  if (managedRuleScope !== 'selected') {
+    return { selectedDevices, managedRuleIds, managedRuleScope };
+  }
+
+  const selectedDeviceIds = new Set(selectedDevices);
+  const enabledRuleIds = enabledRules
+    .filter((rule) => selectedDeviceIds.has(rule.deviceId))
+    .map((rule) => rule.id);
+  const selectedRuleIds = new Set(managedRuleIds);
+  const coversEveryEnabledRule =
+    enabledRuleIds.length > 0 &&
+    enabledRuleIds.length === selectedRuleIds.size &&
+    enabledRuleIds.every((id) => selectedRuleIds.has(id));
+
+  return coversEveryEnabledRule
+    ? { selectedDevices, managedRuleIds: [], managedRuleScope: 'all' }
+    : { selectedDevices, managedRuleIds, managedRuleScope };
+};
+
 // Checking a device selects all of its enabled rules (the usual intent); unchecking drops them,
 // so a saved selection never keeps rules of a device that is no longer managed.
 export const toggleManagedDevice = (

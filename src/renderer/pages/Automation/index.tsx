@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Alert, App, Button, Form, Space, Tabs, Typography } from 'antd';
 import { useTranslation } from 'react-i18next';
 
@@ -23,7 +23,11 @@ import {
   buildAutomationEmailConfig,
   buildAutomationTestEmailConfig,
 } from './automationNotification';
-import { getAutomationFieldTab, getDevicesWithoutManagedRules } from './automationSelection';
+import {
+  getAutomationFieldTab,
+  getDevicesWithoutManagedRules,
+  normalizeManagedRuleScope,
+} from './automationSelection';
 import { formatScheduledTime } from './automationTime';
 import AutomationMonitorSection from './components/AutomationMonitorSection';
 import AutomationNotifySection from './components/AutomationNotifySection';
@@ -48,6 +52,7 @@ const Automation: React.FC = () => {
   const [statusRefreshKey, setStatusRefreshKey] = useState(0);
   const [activeTab, setActiveTab] = useState('update');
   const [initialLoading, setInitialLoading] = useState(true);
+  const [deviceLoadRetrying, setDeviceLoadRetrying] = useState(false);
   // Set when saved devices/rules were dropped because they are now disabled.
   const [prunedNotice, setPrunedNotice] = useState<string | null>(null);
   const [formValues, setFormValues] = useState<AutomationFormValues>({
@@ -57,38 +62,46 @@ const Automation: React.FC = () => {
     buildAutomationFormSnapshot({})
   );
 
+  const loadDevicesAndRules = useCallback(async () => {
+    const api = window.electronAPI;
+    let enabledDevices: Device[] = [];
+    let enabledRules: NatRule[] = [];
+    let scopeComplete = false;
+    setDeviceLoadError(null);
+
+    try {
+      if (api?.device?.getAll) {
+        enabledDevices = (await api.device.getAll()).filter((device) => device.enabled);
+        // One unreachable device must not hide the rules of the others.
+        const rulesByDevice = await Promise.allSettled(
+          enabledDevices.map((device) => api.rule.getAll(device.id))
+        );
+        enabledRules = rulesByDevice
+          .flatMap((result) => (result.status === 'fulfilled' ? result.value : []))
+          .filter((rule) => rule.enabled);
+        scopeComplete = rulesByDevice.every((result) => result.status === 'fulfilled');
+        const rejectedRules = rulesByDevice.flatMap((result, index) =>
+          result.status === 'rejected'
+            ? `${enabledDevices[index]?.name || enabledDevices[index]?.id || '未知设备'}：${getErrorMessage(result.reason, '读取规则失败')}`
+            : []
+        );
+        if (rejectedRules.length)
+          setDeviceLoadError(`部分设备规则读取失败：${rejectedRules.join('；')}`);
+        setDevices(enabledDevices);
+        setManagedRules(enabledRules);
+      }
+    } catch (error) {
+      setDeviceLoadError(getErrorMessage(error, '读取设备和规则失败'));
+    }
+
+    return { enabledDevices, enabledRules, scopeComplete };
+  }, []);
+
   useEffect(() => {
     const loadData = async () => {
       const api = window.electronAPI;
-      let enabledDevices: Device[] = [];
-      let enabledRules: NatRule[] = [];
       // Only a complete device and rule read may prune the saved selection.
-      let scopeComplete = false;
-      setDeviceLoadError(null);
-      try {
-        if (api?.device?.getAll) {
-          enabledDevices = (await api.device.getAll()).filter((device) => device.enabled);
-          // One unreachable device must not hide the rules of the others.
-          const rulesByDevice = await Promise.allSettled(
-            enabledDevices.map((device) => api.rule.getAll(device.id))
-          );
-          enabledRules = rulesByDevice
-            .flatMap((result) => (result.status === 'fulfilled' ? result.value : []))
-            .filter((rule) => rule.enabled);
-          scopeComplete = rulesByDevice.every((result) => result.status === 'fulfilled');
-          const rejectedRules = rulesByDevice.flatMap((result, index) =>
-            result.status === 'rejected'
-              ? `${enabledDevices[index]?.name || enabledDevices[index]?.id || '未知设备'}：${getErrorMessage(result.reason, '读取规则失败')}`
-              : []
-          );
-          if (rejectedRules.length)
-            setDeviceLoadError(`部分设备规则读取失败：${rejectedRules.join('；')}`);
-          setDevices(enabledDevices);
-          setManagedRules(enabledRules);
-        }
-      } catch (error) {
-        setDeviceLoadError(getErrorMessage(error, '读取设备和规则失败'));
-      }
+      const { enabledDevices, enabledRules, scopeComplete } = await loadDevicesAndRules();
 
       try {
         if (!api?.config?.get) throw new Error('config API 未就绪');
@@ -111,26 +124,40 @@ const Automation: React.FC = () => {
         let keptDevices = scopeComplete
           ? savedDevices.filter((id) => enabledDevices.some((device) => device.id === id))
           : savedDevices;
-        let keptRules = scopeComplete
+        const keptRules = scopeComplete
           ? savedScope === 'selected'
-            ? savedRules.filter((id) => enabledRules.some((rule) => rule.id === id))
+            ? savedRules.filter((id) =>
+                enabledRules.some((rule) => keptDevices.includes(rule.deviceId) && rule.id === id)
+              )
             : []
           : savedRules;
+        const normalizedRuleSelection = scopeComplete
+          ? normalizeManagedRuleScope({
+              selectedDevices: keptDevices,
+              managedRuleIds: keptRules,
+              managedRuleScope: savedScope,
+              enabledRules,
+            })
+          : {
+              selectedDevices: keptDevices,
+              managedRuleIds: keptRules,
+              managedRuleScope: savedScope,
+            };
         const droppedDevices = Math.max(0, savedDevices.length - keptDevices.length);
         const droppedRules = Math.max(0, savedRules.length - keptRules.length);
         const sameScope = (left: string[], right: string[]) =>
           JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
         const scopeChanged =
-          !sameScope(savedDevices, keptDevices) ||
-          !sameScope(savedRules, keptRules) ||
-          snapshot.formValues.managedRuleScope !== savedScope;
+          !sameScope(savedDevices, normalizedRuleSelection.selectedDevices) ||
+          !sameScope(savedRules, normalizedRuleSelection.managedRuleIds) ||
+          snapshot.formValues.managedRuleScope !== normalizedRuleSelection.managedRuleScope;
         const normalizedSnapshot: AutomationFormSnapshot = {
           ...snapshot,
           formValues: {
             ...snapshot.formValues,
-            selectedDevices: keptDevices,
-            managedRuleIds: keptRules,
-            managedRuleScope: savedScope,
+            selectedDevices: normalizedRuleSelection.selectedDevices,
+            managedRuleIds: normalizedRuleSelection.managedRuleIds,
+            managedRuleScope: normalizedRuleSelection.managedRuleScope,
           },
         };
 
@@ -146,7 +173,11 @@ const Automation: React.FC = () => {
           notices.push(
             `已移除 ${droppedDevices} 台已禁用的设备、${droppedRules} 条已禁用或已删除的规则`
           );
-        if (scopeChanged && snapshot.formValues.autoUpdateEnabled && savedScope === 'all')
+        if (
+          scopeChanged &&
+          snapshot.formValues.autoUpdateEnabled &&
+          normalizedRuleSelection.managedRuleScope === 'all'
+        )
           notices.push('自动更新规则范围已切换为所选设备的全部启用规则');
         setPrunedNotice(notices.length ? `${notices.join('；')}，保存后生效。` : null);
         setLoadError(null);
@@ -158,7 +189,16 @@ const Automation: React.FC = () => {
     };
 
     void loadData();
-  }, [form]);
+  }, [form, loadDevicesAndRules]);
+
+  const handleRetryDeviceLoad = async () => {
+    setDeviceLoadRetrying(true);
+    try {
+      await loadDevicesAndRules();
+    } finally {
+      setDeviceLoadRetrying(false);
+    }
+  };
 
   const handleSelectionChange = (
     selectedDevices: string[],
@@ -354,11 +394,14 @@ const Automation: React.FC = () => {
           devices={devices}
           rules={managedRules}
           deviceLoadError={deviceLoadError}
+          deviceLoadRetrying={deviceLoadRetrying}
+          autoUpdateEnabled={formValues.autoUpdateEnabled === true}
           selectedDeviceIds={formValues.selectedDevices || []}
           managedRuleScope={formValues.managedRuleScope || 'all'}
           managedRuleIds={formValues.managedRuleIds || []}
           onSelectionChange={handleSelectionChange}
           onAutoUpdateEnabledChange={handleAutoUpdateEnabledChange}
+          onRetryDeviceLoad={() => void handleRetryDeviceLoad()}
           t={t}
         />
       ),
@@ -391,6 +434,7 @@ const Automation: React.FC = () => {
       <Form
         form={form}
         layout="vertical"
+        disabled={initialLoading}
         onValuesChange={(_changedValues, allValues) => {
           setHasUnsavedChanges(true);
           setFormValues(allValues);

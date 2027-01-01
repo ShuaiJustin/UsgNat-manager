@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   getAutomationFieldTab,
   getDevicesWithoutManagedRules,
+  normalizeManagedRuleScope,
   resolveManagedRuleSelection,
   toggleManagedDevice,
 } from './automationSelection.ts';
@@ -55,6 +56,37 @@ test('selected devices without any managed rule are reported', () => {
       [{ id: 'a1', deviceId: 'a' }]
     ),
     ['b']
+  );
+});
+
+test('migrates an explicit list that covers every enabled rule to dynamic all-rule scope', () => {
+  assert.deepEqual(
+    normalizeManagedRuleScope({
+      selectedDevices: ['a'],
+      managedRuleIds: ['a1', 'a2'],
+      managedRuleScope: 'selected',
+      enabledRules: [
+        { id: 'a1', deviceId: 'a' },
+        { id: 'a2', deviceId: 'a' },
+        { id: 'b1', deviceId: 'b' },
+      ],
+    }),
+    { selectedDevices: ['a'], managedRuleIds: [], managedRuleScope: 'all' }
+  );
+});
+
+test('keeps explicit exclusions so they remain excluded', () => {
+  assert.deepEqual(
+    normalizeManagedRuleScope({
+      selectedDevices: ['a'],
+      managedRuleIds: ['a1'],
+      managedRuleScope: 'selected',
+      enabledRules: [
+        { id: 'a1', deviceId: 'a' },
+        { id: 'a2', deviceId: 'a' },
+      ],
+    }),
+    { selectedDevices: ['a'], managedRuleIds: ['a1'], managedRuleScope: 'selected' }
   );
 });
 

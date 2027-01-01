@@ -29,6 +29,8 @@ interface AutomationUpdateSectionProps {
   devices: Device[];
   rules: NatRule[];
   deviceLoadError?: string | null;
+  deviceLoadRetrying: boolean;
+  autoUpdateEnabled: boolean;
   selectedDeviceIds: string[];
   managedRuleScope: 'all' | 'selected';
   managedRuleIds: string[];
@@ -38,6 +40,7 @@ interface AutomationUpdateSectionProps {
     managedRuleScope: 'all' | 'selected'
   ) => void;
   onAutoUpdateEnabledChange: (enabled: boolean) => void;
+  onRetryDeviceLoad: () => void;
   t: TFunction;
 }
 
@@ -67,27 +70,41 @@ const AutomationUpdateSection: React.FC<AutomationUpdateSectionProps> = ({
   devices,
   rules,
   deviceLoadError,
+  deviceLoadRetrying,
+  autoUpdateEnabled,
   selectedDeviceIds,
   managedRuleScope,
   managedRuleIds,
   onSelectionChange,
   onAutoUpdateEnabledChange,
+  onRetryDeviceLoad,
   t,
 }) => {
   const navigate = useNavigate();
-  const autoUpdateEnabled = Form.useWatch<boolean>('autoUpdateEnabled');
   const allRulesSelected = managedRuleScope === 'all';
+  const selectedDeviceRules = rules.filter((rule) => selectedDeviceIds.includes(rule.deviceId));
   const selectedCount = allRulesSelected
-    ? rules.filter((rule) => selectedDeviceIds.includes(rule.deviceId)).length
-    : managedRuleIds.length;
+    ? selectedDeviceRules.length
+    : managedRuleIds.filter((id) => selectedDeviceRules.some((rule) => rule.id === id)).length;
+  const excludedCount = allRulesSelected
+    ? 0
+    : Math.max(0, selectedDeviceRules.length - selectedCount);
 
   return (
     <Card>
       <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-        <Switch checked={autoUpdateEnabled} onChange={onAutoUpdateEnabledChange} />
+        <Switch
+          checked={autoUpdateEnabled}
+          aria-label="启用自动更新"
+          onChange={onAutoUpdateEnabledChange}
+        />
         <div>
           <div style={{ fontWeight: 500 }}>{t('automation.enableAutoUpdate')}</div>
-          <Text type="secondary">公网 IP 变化后，自动更新所选设备的全部启用规则。</Text>
+          <Text type="secondary">
+            {allRulesSelected
+              ? '公网 IP 变化后，自动更新所选设备的全部启用规则。'
+              : '公网 IP 变化后，仅自动更新你选择的规则。'}
+          </Text>
         </div>
       </div>
 
@@ -106,14 +123,17 @@ const AutomationUpdateSection: React.FC<AutomationUpdateSectionProps> = ({
       </div>
 
       {/* Registered so validation and save see the selection managed below. */}
+      <Form.Item name="autoUpdateEnabled" hidden />
       <Form.Item name="selectedDevices" hidden />
       <Form.Item name="managedRuleScope" hidden />
       <Form.Item name="managedRuleIds" hidden />
 
       <h4 style={{ margin: '24px 0 4px' }}>要自动更新的规则</h4>
       <Text type="secondary">
-        开启后会自动包含每台所选设备的全部启用规则。只有需要排除特殊规则时才取消某条规则。
-        {autoUpdateEnabled && selectedCount > 0 && `当前已选 ${selectedCount} 条。`}
+        {allRulesSelected
+          ? '当前范围为所选设备的全部启用规则，新规则会自动纳入。需要排除特殊规则时再取消对应规则。'
+          : `当前仅更新已选择的规则，已排除 ${excludedCount} 条。新增规则需要重新选择。`}
+        {autoUpdateEnabled && selectedCount > 0 && ` 当前已选 ${selectedCount} 条。`}
       </Text>
 
       <Space direction="vertical" style={{ width: '100%', marginTop: 12 }} size={12}>
@@ -124,6 +144,16 @@ const AutomationUpdateSection: React.FC<AutomationUpdateSectionProps> = ({
             style={{ marginBottom: 12 }}
             message="读取设备或规则失败"
             description={deviceLoadError}
+            action={
+              <Space size={8}>
+                <Button size="small" loading={deviceLoadRetrying} onClick={onRetryDeviceLoad}>
+                  重试
+                </Button>
+                <Button size="small" type="link" onClick={() => navigate('/rules')}>
+                  去规则管理
+                </Button>
+              </Space>
+            }
           />
         )}
         {devices.length === 0 && !deviceLoadError && (

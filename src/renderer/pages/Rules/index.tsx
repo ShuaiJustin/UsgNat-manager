@@ -208,6 +208,7 @@ const Rules: React.FC = () => {
       title: t('rules.ruleName'),
       dataIndex: 'ruleName',
       key: 'ruleName',
+      width: 220,
       sorter: (left, right) =>
         left.ruleName.localeCompare(right.ruleName, 'zh-CN', { numeric: true }),
       render: (name: string, record) => (
@@ -222,6 +223,7 @@ const Rules: React.FC = () => {
       title: t('rules.protocol'),
       dataIndex: 'protocol',
       key: 'protocol',
+      width: 90,
       sorter: (left, right) => left.protocol.localeCompare(right.protocol),
       render: (protocol: NatRule['protocol']) => <Tag color="blue">{protocol}</Tag>,
     },
@@ -229,24 +231,28 @@ const Rules: React.FC = () => {
       title: t('rules.globalIP'),
       dataIndex: 'globalIp',
       key: 'globalIp',
+      width: 140,
       sorter: (left, right) => compareIPv4(left.globalIp, right.globalIp),
     },
     {
       title: t('rules.globalPort'),
       dataIndex: 'globalPort',
       key: 'globalPort',
+      width: 110,
       sorter: (left, right) => compareNatPort(left.globalPort, right.globalPort),
     },
     {
       title: t('rules.insideIP'),
       dataIndex: 'insideIp',
       key: 'insideIp',
+      width: 140,
       sorter: (left, right) => compareIPv4(left.insideIp, right.insideIp),
     },
     {
       title: t('rules.insidePort'),
       dataIndex: 'insidePort',
       key: 'insidePort',
+      width: 110,
       sorter: (left, right) => compareNatPort(left.insidePort, right.insidePort),
     },
     {
@@ -784,6 +790,7 @@ const Rules: React.FC = () => {
           )}
 
           <Table
+            className="rules-table"
             rowSelection={{
               selectedRowKeys,
               onChange: (nextKeys) => setSelectedRowKeys(nextKeys),
@@ -794,6 +801,7 @@ const Rules: React.FC = () => {
             loading={isLoading && !rules}
             rowKey="id"
             rowClassName={(record) => (isPendingState(record.syncState) ? 'rule-row-pending' : '')}
+            scroll={{ x: 1180 }}
             pagination={createTablePagination(10, '条')}
           />
         </Space>

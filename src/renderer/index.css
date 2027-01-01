@@ -152,6 +152,10 @@ body {
   background: #fffbe6;
 }
 
+.rules-table .ant-table-thead > tr > th {
+  white-space: nowrap;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .title-bar-icon {
     backdrop-filter: none;
