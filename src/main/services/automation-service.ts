@@ -119,6 +119,7 @@ export interface AutomationConfig {
   // ponytail: retired. The firewall's interface addresses are now checked before every
   // detected-IP write, so this manual declaration no longer gates anything; kept for old configs.
   clientEgressConfirmed?: boolean;
+  managedRuleScope?: 'all' | 'selected';
   managedRuleIds?: string[];
   windowsNotifyEnabled?: boolean;
   notifyTypes?: string[];
@@ -139,10 +140,11 @@ export interface AutomationConfig {
  */
 class AutomationService extends EventEmitter {
   private config: AutomationConfig = {
-    enabled: false,
-    autoUpdateEnabled: false,
+    enabled: true,
+    autoUpdateEnabled: true,
     triggerType: 'immediate',
     selectedDevices: [],
+    managedRuleScope: 'all',
   };
 
   // eslint-disable-next-line no-undef
@@ -394,8 +396,8 @@ class AutomationService extends EventEmitter {
       if (detectedIP) this.pendingIP = newIP;
       return this.rejectUpdate('已有更新任务在执行，最新观测已保留待对账');
     }
-    if (!this.config.selectedDevices.length || !this.config.managedRuleIds?.length) {
-      return this.rejectUpdate('请明确选择设备及受管规则，已阻止写入');
+    if (!this.config.selectedDevices.length) {
+      return this.rejectUpdate('请至少选择一台设备，已阻止写入');
     }
     if (
       !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(newIP) ||
@@ -516,6 +518,11 @@ class AutomationService extends EventEmitter {
     try {
       const selectedIds = [...new Set(runConfig.selectedDevices)];
       const managedIds = [...new Set(runConfig.managedRuleIds || [])];
+      // Empty scope means all enabled rules. A non-empty legacy list remains an explicit
+      // selection unless the new scope field explicitly opts back into the dynamic mode.
+      const hasExplicitRuleScope =
+        runConfig.managedRuleScope === 'selected' ||
+        (!runConfig.managedRuleScope && managedIds.length > 0);
       const devices = await prisma.device.findMany({
         where: { id: { in: selectedIds }, enabled: true },
       });
@@ -525,17 +532,19 @@ class AutomationService extends EventEmitter {
         throw new Error(`所选设备已删除或禁用，整批停止写入：${invalidDevices.join(', ')}`);
       const scopedRules = await prisma.natRule.findMany({
         where: {
-          id: { in: managedIds },
           deviceId: { in: selectedIds },
           enabled: true,
+          ...(hasExplicitRuleScope ? { id: { in: managedIds } } : {}),
         },
       });
-      const foundRules = new Set(scopedRules.map((rule) => rule.id));
-      const invalidRules = managedIds.filter((id) => !foundRules.has(id));
-      if (invalidRules.length)
-        throw new Error(
-          `受管规则已删除、禁用或不属于所选设备，整批停止写入：${invalidRules.join(', ')}`
-        );
+      if (hasExplicitRuleScope) {
+        const foundRules = new Set(scopedRules.map((rule) => rule.id));
+        const invalidRules = managedIds.filter((id) => !foundRules.has(id));
+        if (invalidRules.length)
+          throw new Error(
+            `受管规则已删除、禁用或不属于所选设备，整批停止写入：${invalidRules.join(', ')}`
+          );
+      }
       const ruleIdsByDevice = new Map<string, string[]>();
       for (const rule of scopedRules) {
         const ids = ruleIdsByDevice.get(rule.deviceId) || [];
@@ -546,6 +555,17 @@ class AutomationService extends EventEmitter {
       if (unscopedDevices.length)
         throw new Error(`所选设备没有启用的受管规则，整批停止写入：${unscopedDevices.join(', ')}`);
       if (await this.stopCancelledUpdate(token)) return summary(true);
+
+      // A detected IP must be valid on every selected firewall before any device is mutated.
+      // The per-device check inside updateDeviceRulesLocked remains in place for changes that
+      // happen after this preflight, while this pass prevents a later device failure from
+      // leaving an earlier device partially updated.
+      if (detectedIP) {
+        for (const device of devices) {
+          if (await this.stopCancelledUpdate(token)) return summary(true);
+          await this.verifyDetectedFirewallIP(device.id, newIP);
+        }
+      }
 
       for (const device of devices) {
         if (await this.stopCancelledUpdate(token)) return summary(true);
@@ -560,6 +580,7 @@ class AutomationService extends EventEmitter {
           );
           results.push({ deviceId: device.id, deviceName: device.name, ...result });
           if (result.cancelled) return summary(true);
+          if (!result.success) break;
         } catch (error) {
           const message = getErrorMessage(error);
           await logger.error('自动更新', `设备 ${device.name} 更新失败：${message}`, {
@@ -571,6 +592,7 @@ class AutomationService extends EventEmitter {
             success: false,
             error: message,
           });
+          break;
         }
         if (await this.stopCancelledUpdate(token)) return summary(true);
       }
@@ -588,7 +610,7 @@ class AutomationService extends EventEmitter {
       return result;
     } catch (error) {
       const message = getErrorMessage(error);
-      await logger.error('自动更新', '批量更新失败', { error: message });
+      await logger.error('自动更新', `批量更新失败：${message}`, { error: message });
       const result = { ...summary(), success: false, error: message };
       this.emit('update-failed', result);
       return result;
@@ -850,6 +872,75 @@ class AutomationService extends EventEmitter {
     );
   }
 
+  private async verifyDetectedFirewallIP(deviceId: string, newIP: string): Promise<void> {
+    return sshManager.withDeviceOperation(deviceId, async () => {
+      const device = await prisma.device.findUnique({ where: { id: deviceId } });
+      if (!device) throw new Error(`设备 ${deviceId} 不存在，已阻止整批写入`);
+      if (!device.enabled) throw new Error(`设备 ${device.name} 已禁用，已阻止整批写入`);
+
+      const credential = await credentialManager.getCredential(deviceId);
+      if (!credential) throw new Error(`设备 ${device.name} 未配置凭据，已阻止整批写入`);
+      if (device.connectionType !== 'SSH') {
+        throw new Error(
+          `Device ${device.name} uses unsupported connection type ${device.connectionType}. Only SSH is supported.`
+        );
+      }
+      if (credential.authType !== 'Password' && credential.authType !== 'PrivateKey') {
+        throw new Error(
+          `Device ${device.name} uses unsupported auth type ${credential.authType}. Only Password and PrivateKey are supported.`
+        );
+      }
+
+      const wasConnected = sshManager.isConnected(deviceId);
+      if (!wasConnected) {
+        const connected = await sshManager.connect(deviceId, {
+          host: device.host,
+          port: device.port,
+          username: credential.username || 'admin',
+          password: credential.password,
+          privateKey: credential.privateKey,
+          passphrase: credential.passphrase,
+        });
+        if (!connected.success) throw new Error(`连接失败: ${connected.message}`);
+      }
+
+      try {
+        await this.verifyDetectedFirewallIPOnConnection(deviceId, device.name, newIP);
+      } finally {
+        if (!wasConnected) await sshManager.disconnect(deviceId);
+      }
+    });
+  }
+
+  private async verifyDetectedFirewallIPOnConnection(
+    deviceId: string,
+    deviceName: string,
+    newIP: string
+  ): Promise<void> {
+    const interfaces = await sshManager.executeCommand(deviceId, INTERFACE_ADDRESS_COMMAND);
+    if (!interfaces.success || interfaces.complete !== true)
+      throw new Error(
+        `无法读取设备接口地址，已阻止整批写入：${interfaces.error || 'SSH命令执行失败（未返回原因）'}`
+      );
+    const routing = await sshManager.executeCommand(deviceId, FIREWALL_DEFAULT_ROUTE_COMMAND);
+    if (!routing.success || routing.complete !== true)
+      throw new Error(
+        `无法读取设备默认路由，已阻止整批写入：${routing.error || 'SSH命令执行失败（未返回原因）'}`
+      );
+    let firewallIP: string;
+    try {
+      firewallIP = selectFirewallWANIP(interfaces.output || '', routing.output || '');
+    } catch (error) {
+      throw new Error(
+        `无法确定设备 ${deviceName} 的WAN公网IP，已阻止整批写入：${getErrorMessage(error)}`
+      );
+    }
+    if (firewallIP !== newIP)
+      throw new Error(
+        `设备 ${deviceName} 的WAN公网IP为 ${firewallIP}，与检测到的 ${newIP} 不一致，已阻止整批写入`
+      );
+  }
+
   private async updateDeviceRulesLocked(
     deviceId: string,
     newIP: string,
@@ -980,19 +1071,7 @@ class AutomationService extends EventEmitter {
         return { success: true, updated: 0, message: '设备配置已一致（回读确认）' };
       }
       if (detectedIP) {
-        // The detected IP is this client's egress. It is only the firewall's public IP when the
-        // firewall itself holds it (dialer/WAN interface); a VPN, proxy or another network on the
-        // client must never be written into NAT rules.
-        // Only lines carrying "address/mask" matter; executeCommand turns paging off first.
-        const interfaces = await sshManager.executeCommand(deviceId, INTERFACE_ADDRESS_COMMAND);
-        if (!interfaces.success || !interfaces.complete)
-          throw new Error(
-            `无法读取设备接口地址，已阻止写入：${interfaces.error || 'SSH命令执行失败（未返回原因）'}`
-          );
-        if (!usgParser.parseInterfaceAddresses(interfaces.output || '').includes(newIP))
-          throw new Error(
-            `检测到的公网IP ${newIP} 不在设备 ${device.name} 的任何接口上（本机网络或代理可能已变化），已阻止写入`
-          );
+        await this.verifyDetectedFirewallIPOnConnection(deviceId, device.name, newIP);
       }
       if (runConfig.securityOptions?.includes('manualConfirm')) {
         // Ask only for a device with observed differences, avoiding a prompt on every matching check.
@@ -1026,19 +1105,12 @@ class AutomationService extends EventEmitter {
           return { success: false, cancelled: true, error: reason };
         }
         if (detectedIP) {
-          // This operation already owns the device lock. Reuse this SSH connection rather
-          // than starting the global resolver, which would try to acquire the same lock.
-          const interfaces = await sshManager.executeCommand(deviceId, INTERFACE_ADDRESS_COMMAND);
-          if (!interfaces.success || interfaces.complete !== true)
-            throw new Error('确认后设备WAN地址读取失败或不完整，已阻止写入');
-          const routing = await sshManager.executeCommand(deviceId, FIREWALL_DEFAULT_ROUTE_COMMAND);
-          if (!routing.success || routing.complete !== true)
-            throw new Error('确认后读取默认路由失败，已阻止写入');
-          const latest = selectFirewallWANIP(interfaces.output || '', routing.output);
-          if (latest !== newIP) {
-            this.pendingIP = latest;
+          try {
+            await this.verifyDetectedFirewallIPOnConnection(deviceId, device.name, newIP);
+          } catch (error) {
+            const message = getErrorMessage(error);
             this.emit('update-cancelled', { reason: '确认期间公网IP已变化，需要重新确认' });
-            return { success: false, cancelled: true, error: '确认期间公网IP已变化，需要重新确认' };
+            return { success: false, cancelled: true, error: message };
           }
         }
       }
@@ -1074,6 +1146,7 @@ class AutomationService extends EventEmitter {
           throw new Error('确认或备份期间设备受管规则已变化，请重新对账确认');
         }
       }
+      if (detectedIP) await this.verifyDetectedFirewallIPOnConnection(deviceId, device.name, newIP);
       before = freshRules;
       const changing = new Set(changedRules.map((rule) => rule.ruleName));
       expected = freshRules.map((rule) =>
@@ -1113,6 +1186,9 @@ class AutomationService extends EventEmitter {
         await saveState.clear();
         throw new Error('更新已取消，未开始设备写入');
       }
+      // Recheck immediately before dispatching the first mutating command. This closes the
+      // longest gap between WAN validation and the device write while still failing closed.
+      if (detectedIP) await this.verifyDetectedFirewallIPOnConnection(deviceId, device.name, newIP);
       // SSH batches can partially apply; failed results remain unknown until another read.
       writeAttempted = true;
       // The rules page must re-read this device; its cached snapshot is about to be wrong.
@@ -1319,7 +1395,13 @@ class AutomationService extends EventEmitter {
    */
   updateConfig(config: Partial<AutomationConfig>) {
     const oldConfig = { ...this.config };
-    this.config = { ...this.config, ...config };
+    const normalizedConfig = { ...config };
+    // Older callers only supplied managedRuleIds. Preserve their explicit selection semantics
+    // while new callers can opt into the dynamic all-enabled scope explicitly.
+    if (config.managedRuleScope === undefined && config.managedRuleIds !== undefined) {
+      normalizedConfig.managedRuleScope = config.managedRuleIds.length ? 'selected' : 'all';
+    }
+    this.config = { ...this.config, ...normalizedConfig };
     if (JSON.stringify(oldConfig.selectedDevices) !== JSON.stringify(this.config.selectedDevices))
       ipMonitor.invalidateObservation();
     if (config.windowsNotifyEnabled !== undefined || config.notifyTypes !== undefined) {

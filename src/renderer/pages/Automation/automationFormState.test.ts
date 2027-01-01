@@ -12,10 +12,36 @@ test('partial saved settings keep form defaults usable for validation', () => {
   assert.equal(formValues.smtpPort, '465');
 });
 
+test('legacy saved automation without an auto-update flag stays disabled', () => {
+  const { formValues } = buildAutomationFormSnapshot({
+    automationConfig: { selectedDevices: ['device-1'] },
+  });
+  assert.equal(formValues.autoUpdateEnabled, false);
+});
+
 import {
   buildAutomationFormSnapshot,
+  buildAutomationToggleValues,
   createAutomationFormSnapshot,
 } from './automationFormState.ts';
+
+test('enabling auto update keeps device selection explicit', () => {
+  const enabled = buildAutomationToggleValues(
+    { selectedDevices: [], managedRuleIds: ['rule-1'], managedRuleScope: 'selected' },
+    true
+  );
+  assert.deepEqual(enabled.selectedDevices, []);
+  assert.deepEqual(enabled.managedRuleIds, []);
+  assert.equal(enabled.managedRuleScope, 'all');
+
+  const existing = buildAutomationToggleValues(
+    { selectedDevices: ['device-1'], managedRuleIds: ['rule-1'], managedRuleScope: 'selected' },
+    true
+  );
+  assert.deepEqual(existing.selectedDevices, ['device-1']);
+  assert.deepEqual(existing.managedRuleIds, ['rule-1']);
+  assert.equal(existing.managedRuleScope, 'selected');
+});
 
 test('automation snapshots preserve explicit outlet ownership and managed rule scope', () => {
   const snapshot = buildAutomationFormSnapshot({
@@ -25,6 +51,7 @@ test('automation snapshots preserve explicit outlet ownership and managed rule s
     },
   });
   assert.equal(snapshot.formValues.clientEgressConfirmed, true);
+  assert.equal(snapshot.formValues.managedRuleScope, 'selected');
   assert.deepEqual(snapshot.formValues.managedRuleIds, ['rule-1']);
   const defaults = createAutomationFormSnapshot(
     {},
@@ -35,6 +62,7 @@ test('automation snapshots preserve explicit outlet ownership and managed rule s
     }
   );
   assert.equal(defaults.formValues.clientEgressConfirmed, false);
+  assert.equal(defaults.formValues.managedRuleScope, 'all');
   assert.deepEqual(defaults.formValues.managedRuleIds, []);
 });
 
@@ -55,6 +83,7 @@ test('saved automation settings exclude notification secrets and require safety 
   assert.equal('appSecret' in stored, false);
   assert.equal(stored.clientEgressConfirmed, true);
   assert.deepEqual(stored.managedRuleIds, ['rule-1']);
+  assert.equal(stored.managedRuleScope, 'selected');
   assert.ok(stored.backupOptions?.includes('autoBackup'));
   assert.ok(stored.securityOptions?.includes('verifyRules'));
 });

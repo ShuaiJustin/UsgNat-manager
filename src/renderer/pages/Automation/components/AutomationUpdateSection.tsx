@@ -5,6 +5,7 @@ import {
   Checkbox,
   Collapse,
   Empty,
+  Alert,
   Form,
   InputNumber,
   Radio,
@@ -20,16 +21,23 @@ import type { TFunction } from 'i18next';
 import { useNavigate } from 'react-router-dom';
 
 import type { Device, NatRule } from '@/types';
-import { toggleManagedDevice } from '../automationSelection';
+import { resolveManagedRuleSelection, toggleManagedDevice } from '../automationSelection';
 
 const { Text } = Typography;
 
 interface AutomationUpdateSectionProps {
   devices: Device[];
   rules: NatRule[];
+  deviceLoadError?: string | null;
   selectedDeviceIds: string[];
+  managedRuleScope: 'all' | 'selected';
   managedRuleIds: string[];
-  onSelectionChange: (selectedDevices: string[], managedRuleIds: string[]) => void;
+  onSelectionChange: (
+    selectedDevices: string[],
+    managedRuleIds: string[],
+    managedRuleScope: 'all' | 'selected'
+  ) => void;
+  onAutoUpdateEnabledChange: (enabled: boolean) => void;
   t: TFunction;
 }
 
@@ -58,24 +66,28 @@ const ruleColumns = [
 const AutomationUpdateSection: React.FC<AutomationUpdateSectionProps> = ({
   devices,
   rules,
+  deviceLoadError,
   selectedDeviceIds,
+  managedRuleScope,
   managedRuleIds,
   onSelectionChange,
+  onAutoUpdateEnabledChange,
   t,
 }) => {
   const navigate = useNavigate();
   const autoUpdateEnabled = Form.useWatch<boolean>('autoUpdateEnabled');
-  const selectedCount = managedRuleIds.length;
+  const allRulesSelected = managedRuleScope === 'all';
+  const selectedCount = allRulesSelected
+    ? rules.filter((rule) => selectedDeviceIds.includes(rule.deviceId)).length
+    : managedRuleIds.length;
 
   return (
     <Card>
       <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
-        <Form.Item name="autoUpdateEnabled" valuePropName="checked" noStyle>
-          <Switch />
-        </Form.Item>
+        <Switch checked={autoUpdateEnabled} onChange={onAutoUpdateEnabledChange} />
         <div>
           <div style={{ fontWeight: 500 }}>{t('automation.enableAutoUpdate')}</div>
-          <Text type="secondary">公网 IP 变化后，自动把下面勾选的规则改成新的公网 IP。</Text>
+          <Text type="secondary">公网 IP 变化后，自动更新所选设备的全部启用规则。</Text>
         </div>
       </div>
 
@@ -95,16 +107,26 @@ const AutomationUpdateSection: React.FC<AutomationUpdateSectionProps> = ({
 
       {/* Registered so validation and save see the selection managed below. */}
       <Form.Item name="selectedDevices" hidden />
+      <Form.Item name="managedRuleScope" hidden />
       <Form.Item name="managedRuleIds" hidden />
 
       <h4 style={{ margin: '24px 0 4px' }}>要自动更新的规则</h4>
       <Text type="secondary">
-        勾选设备后默认选中它的全部启用规则，可以再取消不想自动修改的规则。
+        开启后会自动包含每台所选设备的全部启用规则。只有需要排除特殊规则时才取消某条规则。
         {autoUpdateEnabled && selectedCount > 0 && `当前已选 ${selectedCount} 条。`}
       </Text>
 
       <Space direction="vertical" style={{ width: '100%', marginTop: 12 }} size={12}>
-        {devices.length === 0 && (
+        {deviceLoadError && (
+          <Alert
+            type="error"
+            showIcon
+            style={{ marginBottom: 12 }}
+            message="读取设备或规则失败"
+            description={deviceLoadError}
+          />
+        )}
+        {devices.length === 0 && !deviceLoadError && (
           <Empty description="还没有启用的设备" image={Empty.PRESENTED_IMAGE_SIMPLE}>
             <Button onClick={() => navigate('/devices')}>去添加设备</Button>
           </Empty>
@@ -112,7 +134,9 @@ const AutomationUpdateSection: React.FC<AutomationUpdateSectionProps> = ({
         {devices.map((device) => {
           const deviceRules = rules.filter((rule) => rule.deviceId === device.id);
           const checked = selectedDeviceIds.includes(device.id);
-          const chosen = deviceRules.filter((rule) => managedRuleIds.includes(rule.id));
+          const chosen = allRulesSelected
+            ? deviceRules
+            : deviceRules.filter((rule) => managedRuleIds.includes(rule.id));
           return (
             <div
               key={device.id}
@@ -125,16 +149,27 @@ const AutomationUpdateSection: React.FC<AutomationUpdateSectionProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Checkbox
                   checked={checked}
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    if (allRulesSelected) {
+                      onSelectionChange(
+                        event.target.checked
+                          ? [...new Set([...selectedDeviceIds, device.id])]
+                          : selectedDeviceIds.filter((id) => id !== device.id),
+                        [],
+                        'all'
+                      );
+                      return;
+                    }
                     onSelectionChange(
                       ...toggleManagedDevice(
                         { selectedDevices: selectedDeviceIds, managedRuleIds },
                         device.id,
                         event.target.checked,
                         deviceRules.map((rule) => rule.id)
-                      )
-                    )
-                  }
+                      ),
+                      'selected'
+                    );
+                  }}
                 >
                   <span style={{ fontWeight: 500 }}>{device.name}</span>
                 </Checkbox>
@@ -162,13 +197,35 @@ const AutomationUpdateSection: React.FC<AutomationUpdateSectionProps> = ({
                     rowSelection={{
                       selectedRowKeys: chosen.map((rule) => rule.id),
                       getCheckboxProps: (rule) => ({ title: rule.ruleName }),
-                      onChange: (keys) =>
-                        onSelectionChange(selectedDeviceIds, [
-                          ...managedRuleIds.filter(
-                            (id) => !deviceRules.some((rule) => rule.id === id)
-                          ),
-                          ...(keys as string[]),
-                        ]),
+                      onChange: (keys) => {
+                        const nextKeys = keys as string[];
+                        if (allRulesSelected) {
+                          const allSelectedRuleIds = rules
+                            .filter((rule) => selectedDeviceIds.includes(rule.deviceId))
+                            .map((rule) => rule.id);
+                          const nextSelection = resolveManagedRuleSelection({
+                            allRuleIds: allSelectedRuleIds,
+                            currentDeviceRuleIds: deviceRules.map((rule) => rule.id),
+                            nextDeviceRuleIds: nextKeys,
+                          });
+                          onSelectionChange(
+                            selectedDeviceIds,
+                            nextSelection.managedRuleIds,
+                            nextSelection.managedRuleScope
+                          );
+                          return;
+                        }
+                        onSelectionChange(
+                          selectedDeviceIds,
+                          [
+                            ...managedRuleIds.filter(
+                              (id) => !deviceRules.some((rule) => rule.id === id)
+                            ),
+                            ...nextKeys,
+                          ],
+                          'selected'
+                        );
+                      },
                     }}
                   />
                 ) : (

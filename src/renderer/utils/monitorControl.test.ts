@@ -10,6 +10,7 @@ test('monitor restarts preserve explicit managed scope and notification choices'
     notifyTypes: ['updateFailed'],
   });
   assert.equal(config.clientEgressConfirmed, true);
+  assert.equal(config.managedRuleScope, 'selected');
   assert.deepEqual(config.managedRuleIds, ['rule-1']);
   assert.equal(config.windowsNotifyEnabled, false);
   assert.deepEqual(config.notifyTypes, ['updateFailed']);
@@ -34,6 +35,8 @@ type AutomationConfig = {
   delayMinutes?: number;
   scheduledTime?: string | null;
   selectedDevices?: string[];
+  managedRuleScope?: 'all' | 'selected';
+  managedRuleIds?: string[];
   checkInterval?: number;
   confirmCount?: number;
   checkSources?: string[];
@@ -132,6 +135,7 @@ test('startMonitoringService prefers automation start when saved automation moni
     scheduledTime: null,
     selectedDevices: ['device-1'],
     clientEgressConfirmed: false,
+    managedRuleScope: 'all',
     managedRuleIds: [],
     windowsNotifyEnabled: true,
     notifyTypes: ['ipChange', 'updateSuccess', 'updateFailed'],
@@ -173,6 +177,25 @@ test('startMonitoringService falls back to raw monitor start when automation mon
   assert.equal(result.success, true);
   assert.equal(automationStartCalled, false);
   assert.equal(monitorStartCalled, true);
+});
+
+test('startMonitoringService uses the enabled automation defaults when no config exists', async () => {
+  let automationStartConfig: AutomationConfig | null = null;
+  const result = await startMonitoringService({
+    config: { get: createConfigGetter(null) },
+    automation: {
+      start: async (config) => {
+        automationStartConfig = config;
+        return { success: true };
+      },
+    },
+    monitor: { start: async () => ({ success: true }) },
+  });
+
+  assert.equal(result.success, true);
+  assert.ok(automationStartConfig);
+  assert.equal((automationStartConfig as AutomationConfig).autoUpdateEnabled, true);
+  assert.equal((automationStartConfig as AutomationConfig).managedRuleScope, 'all');
 });
 
 test('stopMonitoringService prefers automation stop when automation status reports monitoring', async () => {

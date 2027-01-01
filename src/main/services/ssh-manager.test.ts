@@ -16,6 +16,8 @@ import {
   getSingleCommandCloseResult,
   isValidFirstHostKeyTrust,
   isBatchCloseComplete,
+  describeConnectionFailure,
+  isTransientConnectionFailure,
 } from './ssh-manager-helpers.ts';
 
 test('SSH host keys require explicit matching trust and disclose unknown/changed fingerprints', () => {
@@ -176,6 +178,15 @@ test('classifies server-side close/reset during intentional disconnect as benign
     isBenignSshDisconnectError(new Error('All configured authentication methods failed')),
     false
   );
+});
+
+test('turns ECONNRESET into one actionable connection message and allows one read retry', () => {
+  assert.equal(
+    describeConnectionFailure('连接失败: read ECONNRESET'),
+    '设备重置了 SSH 连接（ECONNRESET），请检查设备 SSH 服务、会话数和网络稳定性'
+  );
+  assert.equal(isTransientConnectionFailure('Stream错误: read ECONNRESET'), true);
+  assert.equal(isTransientConnectionFailure('All configured authentication methods failed'), false);
 });
 
 test('starts batch commands when USG shell opens without an initial prompt', async () => {

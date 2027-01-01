@@ -15,6 +15,7 @@ export type AutomationFormValues = {
   scheduledTime?: Dayjs | string | null;
   selectedDevices?: string[];
   clientEgressConfirmed?: boolean;
+  managedRuleScope?: 'all' | 'selected';
   managedRuleIds?: string[];
   backupOptions?: string[];
   backupKeepCount?: number;
@@ -66,6 +67,29 @@ export type AutomationFormSnapshot = {
   wechatType: string;
 };
 
+export const buildAutomationToggleValues = (
+  values: AutomationFormValues,
+  enabled: boolean
+): Pick<
+  AutomationFormValues,
+  'autoUpdateEnabled' | 'selectedDevices' | 'managedRuleIds' | 'managedRuleScope'
+> => {
+  const selectedDevices = values.selectedDevices ?? [];
+  const managedRuleIds = values.managedRuleIds ?? [];
+  const storedScope = values.managedRuleScope ?? (managedRuleIds.length ? 'selected' : 'all');
+  const hasDeviceScope = selectedDevices.length > 0;
+  const managedRuleScope = enabled && !hasDeviceScope ? 'all' : storedScope;
+  const nextManagedRuleIds =
+    enabled && (!hasDeviceScope || managedRuleScope !== 'selected') ? [] : managedRuleIds;
+
+  return {
+    autoUpdateEnabled: enabled,
+    selectedDevices,
+    managedRuleIds: nextManagedRuleIds,
+    managedRuleScope,
+  };
+};
+
 const DEFAULT_NOTIFY_TYPES = ['ipChange', 'updateSuccess', 'updateFailed'];
 
 export const buildStoredAutomationSettings = (
@@ -81,6 +105,7 @@ export const buildStoredAutomationSettings = (
   scheduledTime: values.scheduledTime,
   selectedDevices: values.selectedDevices ?? [],
   clientEgressConfirmed: values.clientEgressConfirmed === true,
+  managedRuleScope: values.managedRuleScope ?? (values.managedRuleIds?.length ? 'selected' : 'all'),
   managedRuleIds: values.managedRuleIds ?? [],
   backupOptions: Array.from(new Set(['autoBackup', ...(values.backupOptions ?? [])])),
   backupKeepCount: values.backupKeepCount ?? 10,
@@ -131,12 +156,17 @@ export const buildAutomationFormSnapshot = ({
       checkInterval: automationConfig.checkInterval,
       confirmCount: automationConfig.confirmCount,
       checkSources: normalizeAutomationCheckSources(automationConfig.checkSources),
+      // A persisted automation object represents an existing user's choice. Older objects that
+      // predate this field must stay disabled in the UI, matching the main-process runtime.
       autoUpdateEnabled: automationConfig.autoUpdateEnabled ?? false,
       triggerType: automationConfig.triggerType,
       delayMinutes: automationConfig.delayMinutes,
       scheduledTime: parseScheduledTime(automationConfig.scheduledTime),
       selectedDevices: automationConfig.selectedDevices,
       clientEgressConfirmed: automationConfig.clientEgressConfirmed === true,
+      managedRuleScope:
+        automationConfig.managedRuleScope ??
+        (automationConfig.managedRuleIds?.length ? 'selected' : 'all'),
       managedRuleIds: automationConfig.managedRuleIds ?? [],
       backupOptions: automationConfig.backupOptions,
       backupKeepCount: automationConfig.backupKeepCount,
@@ -214,6 +244,8 @@ export const createAutomationFormSnapshot = (
     checkSources: normalizeAutomationCheckSources(formValues.checkSources),
     selectedDevices: formValues.selectedDevices ?? [],
     clientEgressConfirmed: formValues.clientEgressConfirmed === true,
+    managedRuleScope:
+      formValues.managedRuleScope ?? (formValues.managedRuleIds?.length ? 'selected' : 'all'),
     managedRuleIds: formValues.managedRuleIds ?? [],
     backupOptions: Array.from(new Set(['autoBackup', ...(formValues.backupOptions ?? [])])),
     securityOptions: Array.from(new Set(['verifyRules', ...(formValues.securityOptions ?? [])])),

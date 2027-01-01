@@ -1,8 +1,7 @@
 import { BrowserWindow, app, session } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
-import * as https from 'https';
-import * as http from 'http';
+import { downloadInstaller } from './update-download';
 import * as crypto from 'crypto';
 import { spawn } from 'child_process';
 import { isDevMode } from '../runtime-mode';
@@ -12,17 +11,14 @@ import { backupService } from './backup-service';
 import { resolveUpdateProxyAgent } from './update-proxy';
 import {
   areUpdateArtifactsEqual,
-  assertDownloadWithinExpectedSize,
   assertExpectedUpdateArtifact,
   assertSecureUpdateServerUrl,
   assertSafeUpdateRedirect,
   assertUpdateOperationAllowed,
   assertUpdaterPlatformSupported,
   buildLatestVersionApiUrl,
-  closeAndDeleteFile,
   compareVersions,
   createInstallerLaunchArgs,
-  createDownloadProgressReporter,
   createSetupInstallerFileName,
   ensureUpdateBackup,
   getUpdateCheckIntervalMs,
@@ -33,6 +29,9 @@ import {
   parseUpdateServerUrls,
   fetchUpdateManifest,
   DEFAULT_UPDATE_SERVER_URLS,
+  GITHUB_RELEASES_API,
+  githubAssetUrl,
+  UpdateNetworkError,
   resolveDownloadedInstaller,
   resolveUpdateAssetUrl,
   runDownloadOperation,
@@ -82,8 +81,13 @@ type MandatoryUpdateStateHandler = (required: boolean) => void | Promise<void>;
 const getErrorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-const resolveUpdateAgent = (url: string) =>
-  resolveUpdateProxyAgent(url, (target) => session.defaultSession.resolveProxy(target));
+const resolveUpdateAgent = (url: string, signal?: globalThis.AbortSignal) =>
+  resolveUpdateProxyAgent(
+    url,
+    (target) => session.defaultSession.resolveProxy(target),
+    undefined,
+    signal
+  );
 
 /**
  * 自定义更新服务
@@ -107,7 +111,10 @@ class CustomUpdater {
   private periodicGeneration = 0;
   private periodicCheckTimer: ReturnType<typeof setInterval> | null = null;
   private lastCheckTime: number = 0;
-  private readonly maxRetries = 3;
+  private githubSource?: { info: UpdateVersionInfo; url: string };
+  private readonly useOfficialFallback = !process.env.USG_UPDATE_SERVER_URLS?.split(',').some(
+    (url) => url.trim()
+  );
   private mandatoryUpdateStateHandler: MandatoryUpdateStateHandler | null = null;
 
   /**
@@ -438,16 +445,37 @@ class CustomUpdater {
       currentVersion,
     });
 
-    const data = await fetchUpdateManifest(
-      apiUrl,
-      `USG-NAT-Manager/${currentVersion}`,
-      0,
-      resolveUpdateAgent
-    );
+    const userAgent = `USG-NAT-Manager/${currentVersion}`;
+    let data: string;
+    let release: unknown;
+    try {
+      data = await fetchUpdateManifest(apiUrl, userAgent, 0, resolveUpdateAgent);
+    } catch (error) {
+      if (
+        !this.useOfficialFallback ||
+        serverUrl !== DEFAULT_UPDATE_SERVER_URLS[0] ||
+        !(error instanceof UpdateNetworkError)
+      )
+        throw error;
+      logger.warning('自动更新', '主入口无法访问，正在通过 GitHub API 获取版本信息');
+      release = JSON.parse(
+        await fetchUpdateManifest(`${GITHUB_RELEASES_API}/latest`, userAgent, 0, resolveUpdateAgent)
+      );
+      data = await fetchUpdateManifest(
+        githubAssetUrl(release),
+        userAgent,
+        0,
+        resolveUpdateAgent,
+        'application/octet-stream'
+      );
+    }
     const versionInfo = parseVerifiedUpdateVersionInfo(
       JSON.parse(data) as unknown,
       UPDATE_SIGNING_PUBLIC_KEY
     );
+    this.githubSource = release
+      ? { info: versionInfo, url: githubAssetUrl(release, versionInfo) }
+      : undefined;
     versionInfo._serverUrl = serverUrl;
     return versionInfo;
   }
@@ -479,7 +507,7 @@ class CustomUpdater {
             policySignature: versionInfo.policySignature,
           });
         }
-        await this.downloadUpdateWithRetry(versionInfo);
+        await this.downloadAndVerify(versionInfo);
       },
       (error) => {
         this.discardDownloadedUpdate();
@@ -500,78 +528,56 @@ class CustomUpdater {
     this.sendDownloadedUpdateMessage(versionInfo);
   }
 
-  /**
-   * 带重试机制的下载
-   */
-  private async downloadUpdateWithRetry(versionInfo: UpdateVersionInfo): Promise<void> {
-    let lastError: Error | null = null;
+  private async downloadAndVerify(versionInfo: UpdateVersionInfo): Promise<void> {
+    const fullFile = versionInfo.files.full;
+    const serverUrl = versionInfo._serverUrl || this.updateServerUrls[0];
+    assertSecureUpdateServerUrl(serverUrl, isDevMode());
+    const downloadUrl = resolveUpdateAssetUrl(fullFile.url, serverUrl);
+    assertSafeUpdateRedirect(serverUrl, downloadUrl);
+    if (!this.downloadDirectoryPath) throw new Error('更新下载目录不存在');
+    const filePath = path.join(
+      this.downloadDirectoryPath,
+      createSetupInstallerFileName(versionInfo.version)
+    );
 
-    for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
-      try {
-        logger.info('自动更新', `开始下载更新 (尝试 ${attempt}/${this.maxRetries})`);
-
-        const fullFile = versionInfo.files.full;
-
-        // 构建下载地址
-        const serverUrl = versionInfo._serverUrl || this.updateServerUrls[0];
-        assertSecureUpdateServerUrl(serverUrl, isDevMode());
-        const downloadUrl = resolveUpdateAssetUrl(fullFile.url, serverUrl);
-        assertSafeUpdateRedirect(serverUrl, downloadUrl);
-
-        if (!this.downloadDirectoryPath) {
-          throw new Error('更新下载目录不存在');
-        }
-        // 使用版本号构建文件名，确保有正确的扩展名
-        const fileName = createSetupInstallerFileName(versionInfo.version);
-        const filePath = path.join(this.downloadDirectoryPath, fileName);
-
-        await withUnverifiedDownloadCleanup(filePath, async () => {
-          await this.downloadFile(downloadUrl, filePath, fullFile.size);
-
-          if (!fs.existsSync(filePath)) {
-            throw new Error('下载完成但文件不存在');
-          }
-
-          const fileStats = fs.statSync(filePath);
-          logger.info('自动更新', '文件下载完成', {
-            size: `${(fileStats.size / 1024 / 1024).toFixed(2)} MB`,
-          });
-
-          logger.info('自动更新', '正在校验文件大小、SHA-256和数字签名...');
-          const fileHash = await this.calculateSHA256(filePath);
-
-          validateDownloadedUpdate(
-            versionInfo.version,
-            fullFile,
-            fileStats.size,
-            fileHash,
-            UPDATE_SIGNING_PUBLIC_KEY
+    let source = downloadUrl;
+    let fallback: (() => Promise<string>) | undefined;
+    if (this.useOfficialFallback && serverUrl === DEFAULT_UPDATE_SERVER_URLS[0]) {
+      if (this.githubSource?.info === versionInfo) {
+        source = this.githubSource.url;
+        fallback = async () => downloadUrl;
+      } else {
+        fallback = async () => {
+          const release = await fetchUpdateManifest(
+            `${GITHUB_RELEASES_API}/tags/v${versionInfo.version}`,
+            `USG-NAT-Manager/${app.getVersion()}`,
+            0,
+            resolveUpdateAgent
           );
-        });
-
-        logger.success('自动更新', '文件大小、SHA-256和数字签名校验通过');
-
-        this.downloadedFilePath = filePath;
-        this.downloadedVersionInfo = versionInfo;
-        logger.success('自动更新', '更新下载完成', { filePath });
-
-        return;
-      } catch (error: unknown) {
-        lastError = error instanceof Error ? error : new Error(String(error));
-        logger.error('自动更新', `下载失败 (尝试 ${attempt}/${this.maxRetries})`, {
-          error: getErrorMessage(error),
-        });
-
-        if (attempt < this.maxRetries) {
-          const delay = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
-          logger.info('自动更新', `${delay}ms 后重试...`);
-          await new Promise((resolve) => setTimeout(resolve, delay));
-        }
+          return githubAssetUrl(JSON.parse(release), versionInfo);
+        };
       }
     }
 
-    logger.error('自动更新', `下载失败，已重试 ${this.maxRetries} 次`);
-    throw lastError || new Error('下载失败');
+    logger.info('自动更新', '开始下载更新', { version: versionInfo.version });
+    await withUnverifiedDownloadCleanup(filePath, async () => {
+      await this.downloadFile(source, filePath, fullFile.size, fallback);
+      const fileStats = fs.statSync(filePath);
+      logger.info('自动更新', '文件下载完成，正在校验大小、SHA-256 和数字签名', {
+        size: fileStats.size,
+      });
+      const fileHash = await this.calculateSHA256(filePath);
+      validateDownloadedUpdate(
+        versionInfo.version,
+        fullFile,
+        fileStats.size,
+        fileHash,
+        UPDATE_SIGNING_PUBLIC_KEY
+      );
+    });
+    this.downloadedFilePath = filePath;
+    this.downloadedVersionInfo = versionInfo;
+    logger.success('自动更新', '更新下载完成，文件大小、SHA-256 和数字签名校验通过');
   }
 
   /**
@@ -596,155 +602,25 @@ class CustomUpdater {
     });
   }
 
-  /**
-   * 下载文件（支持重定向和完整的错误处理）
-   */
   private async downloadFile(
     url: string,
     filePath: string,
-    expectedSize: number,
-    redirectCount = 0
+    size: number,
+    fallback?: () => Promise<string>
   ): Promise<void> {
-    const maxRedirects = 5;
-    const agent = await resolveUpdateAgent(url);
-
-    return new Promise((resolve, reject) => {
-      assertSafeUpdateRedirect(url, url);
-      const client = url.startsWith('https') ? https : http;
-      const file = fs.createWriteStream(filePath);
-      let isSettled = false;
-      let request: http.ClientRequest | null = null;
-      let response: http.IncomingMessage | null = null;
-
-      const fail = (error: unknown) => {
-        if (isSettled) {
-          return;
+    await downloadInstaller({
+      url,
+      filePath,
+      size,
+      fallback,
+      userAgent: `USG-NAT-Manager/${app.getVersion()}`,
+      resolveAgent: resolveUpdateAgent,
+      onProgress: (data) => {
+        if (!this.isMandatoryUpdateRequired()) {
+          this.currentDialogMessage = { event: 'download-progress', data };
         }
-
-        isSettled = true;
-        response?.destroy();
-        request?.destroy();
-        closeAndDeleteFile(file, filePath)
-          .then(() => reject(error))
-          .catch(reject);
-      };
-
-      file.once('error', fail);
-
-      request = client.get(url, { agent }, (res) => {
-        response = res;
-
-        // 处理重定向
-        if (
-          res.statusCode === 301 ||
-          res.statusCode === 302 ||
-          res.statusCode === 303 ||
-          res.statusCode === 307 ||
-          res.statusCode === 308
-        ) {
-          const redirectLocation = res.headers.location;
-          if (!redirectLocation) {
-            res.resume();
-            fail(new Error('重定向缺少 location 头'));
-            return;
-          }
-
-          if (redirectCount >= maxRedirects) {
-            res.resume();
-            fail(new Error('重定向次数超过限制'));
-            return;
-          }
-
-          // 将相对路径转换为绝对URL
-          let redirectUrl: string;
-          try {
-            redirectUrl = resolveUpdateAssetUrl(redirectLocation, url);
-            assertSafeUpdateRedirect(url, redirectUrl);
-          } catch (error: unknown) {
-            res.resume();
-            fail(new Error(`解析重定向URL失败: ${getErrorMessage(error)}`));
-            return;
-          }
-
-          void logger.info('自动更新', '跟随重定向', {
-            redirectCount: redirectCount + 1,
-            maxRedirects,
-          });
-
-          isSettled = true;
-          res.resume();
-          closeAndDeleteFile(file, filePath)
-            .then(() => this.downloadFile(redirectUrl, filePath, expectedSize, redirectCount + 1))
-            .then(resolve)
-            .catch(reject);
-          return;
-        }
-
-        if (res.statusCode !== 200) {
-          res.resume();
-          fail(new Error(`下载失败: HTTP ${res.statusCode}`));
-          return;
-        }
-
-        const totalSize = parseInt(res.headers['content-length'] || '0', 10);
-        let downloadedSize = 0;
-        const reportProgress = createDownloadProgressReporter((progress) =>
-          this.sendMessage('download-progress', progress)
-        );
-
-        try {
-          if (totalSize > 0) {
-            assertDownloadWithinExpectedSize(totalSize, expectedSize);
-          }
-        } catch (error: unknown) {
-          fail(error);
-          return;
-        }
-
-        res.on('data', (chunk) => {
-          if (isSettled) {
-            return;
-          }
-
-          downloadedSize += chunk.length;
-
-          try {
-            assertDownloadWithinExpectedSize(downloadedSize, expectedSize);
-          } catch (error: unknown) {
-            fail(error);
-            return;
-          }
-
-          if (!file.write(chunk)) {
-            // 背压处理：暂停读取直到缓冲区排空
-            res.pause();
-            file.once('drain', () => {
-              res.resume();
-            });
-          }
-
-          reportProgress(downloadedSize, totalSize);
-        });
-
-        res.on('end', () => {
-          if (!isSettled) {
-            file.end(() => {
-              if (!isSettled) {
-                isSettled = true;
-                resolve();
-              }
-            });
-          }
-        });
-
-        res.on('error', fail);
-      });
-
-      request.on('error', fail);
-
-      request.setTimeout(300000, () => {
-        fail(new Error('下载超时 (5分钟)'));
-      });
+        this.sendMessage('download-progress', data);
+      },
     });
   }
 
@@ -890,6 +766,7 @@ class CustomUpdater {
           entry.isFile() && installerPatterns.some((pattern) => pattern.test(entry.name));
         const isUpdateDirectory = entry.isDirectory() && entry.name.startsWith('usg-update-');
 
+        if (path.join(tempDir, entry.name) === this.downloadDirectoryPath) continue;
         if (isInstaller || isUpdateDirectory) {
           const filePath = path.join(tempDir, entry.name);
           try {

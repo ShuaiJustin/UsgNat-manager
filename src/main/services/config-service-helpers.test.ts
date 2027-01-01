@@ -27,6 +27,7 @@ test('stored service config accepts defaulted legacy fields and rejects invalid 
       enabled: false,
       checkSources: ['cip', 'ip138'],
       selectedDevices: [],
+      managedRuleScope: 'all',
     })
   );
   assert.doesNotThrow(() => assertStoredConfiguration('email', { enabled: false }));
@@ -39,6 +40,7 @@ test('stored service config accepts defaulted legacy fields and rejects invalid 
     ['automation', { confirmCount: 1.5 }],
     ['automation', { checkSources: ['unknown'] }],
     ['automation', { selectedDevices: 'd' }],
+    ['automation', { managedRuleScope: 'invalid' }],
     ['automation', { scheduledTime: '25:00' }],
     ['email', { enabled: true, host: 'smtp' }],
     ['email', { auth: { pass: 123 } }],

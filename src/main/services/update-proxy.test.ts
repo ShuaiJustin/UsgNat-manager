@@ -8,6 +8,7 @@ import type { Socket } from 'node:net';
 import vm from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
+import { downloadInstaller } from './update-download.ts';
 import * as helpers from './custom-updater-helpers.ts';
 import { resolveUpdateProxyAgent } from './update-proxy.ts';
 
@@ -78,8 +79,12 @@ test('manifest and installer downloads use the resolved local proxy on every red
     { downloadFile: (url: string, file: string, size: number) => Promise<void> }
   > = {};
   const dependencies: Record<string, unknown> = {
-    electron: { session: { defaultSession: { resolveProxy } } },
+    electron: {
+      app: { getVersion: () => '1.1.18' },
+      session: { defaultSession: { resolveProxy } },
+    },
     './custom-updater-helpers': helpers,
+    './update-download': { downloadInstaller },
     './update-proxy': { resolveUpdateProxyAgent },
     './logger': { logger: { info: async () => {} } },
     './config-service': {},
@@ -121,6 +126,71 @@ test('manifest and installer downloads use the resolved local proxy on every red
   assert.deepEqual(resolved.slice(2), [`${base}/setup`, `${base}/installer.exe`]);
 });
 
+test('a timed out proxy tunnel retries the installer through the system proxy', async (t) => {
+  const proxy = createServer();
+  const origin = createServer((_req, res) => res.end('setup'));
+  let connections = 0;
+  proxy.on('connect', (_req, socket) => {
+    if (++connections === 1) {
+      socket.once('end', () => socket.end());
+      socket.resume();
+      return;
+    }
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    origin.emit('connection', socket);
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  const address = proxy.address();
+  assert.ok(address && typeof address !== 'string');
+  const dir = mkdtempSync(join(tmpdir(), 'usg-proxy-timeout-'));
+  t.after(() => {
+    origin.closeAllConnections();
+    proxy.close();
+    origin.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const filePath = join(dir, 'setup.exe');
+  const phases: string[] = [];
+  await downloadInstaller({
+    filePath,
+    size: 5,
+    url: 'http://no-direct-dns.invalid/setup',
+    userAgent: 'test',
+    resolveAgent: (url) =>
+      resolveUpdateProxyAgent(url, async () => `PROXY 127.0.0.1:${address.port}`, 150),
+    onProgress: (progress) => {
+      if (progress.phase) phases.push(progress.phase);
+    },
+  });
+  assert.deepEqual(phases, ['reconnecting', 'verifying']);
+  assert.equal(connections, 2);
+  assert.equal(readFileSync(filePath, 'utf8'), 'setup');
+});
+
+test('aborting the download group interrupts a pending CONNECT before its deadline', async (t) => {
+  const controller = new globalThis.AbortController();
+  const proxy = createServer();
+  proxy.on('connect', (_req, socket) => {
+    socket.once('end', () => socket.end());
+    socket.resume();
+    controller.abort();
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    proxy.close();
+  });
+  const address = proxy.address();
+  assert.ok(address && typeof address !== 'string');
+  const agent: helpers.UpdateAgentResolver = (url, signal) =>
+    resolveUpdateProxyAgent(url, async () => `PROXY 127.0.0.1:${address.port}`, 5000, signal);
+  const started = Date.now();
+  await assert.rejects(
+    helpers.requestUpdate('https://silent.invalid/setup', {}, agent, controller.signal),
+    { name: 'AbortError' }
+  );
+  assert.ok(Date.now() - started < 2000);
+});
+
 test('silent CONNECT and destination TLS handshakes time out and close their proxy sockets', async (t) => {
   for (const tunnel of [false, true]) {
     const sockets = new Set<Socket>();
@@ -145,7 +215,8 @@ test('silent CONNECT and destination TLS handshakes time out and close their pro
     const agent = (url: string) =>
       resolveUpdateProxyAgent(url, async () => `PROXY 127.0.0.1:${address.port}`, 100);
     await assert.rejects(
-      helpers.fetchUpdateManifest('https://silent.invalid/manifest.json', 'test', 0, agent)
+      helpers.fetchUpdateManifest('https://silent.invalid/manifest.json', 'test', 0, agent),
+      helpers.UpdateNetworkError
     );
     assert.ok(
       Date.now() - started < 2000,

@@ -11,6 +11,7 @@ import { ensureIpcSuccess } from '@/utils/ipcResult';
 import { DEFAULT_AUTOMATION_FORM_VALUES } from './automationDefaults';
 import {
   buildAutomationFormSnapshot,
+  buildAutomationToggleValues,
   buildStoredAutomationSettings,
   createAutomationFormSnapshot,
   type AutomationFormSnapshot,
@@ -43,6 +44,7 @@ const Automation: React.FC = () => {
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   // Saving over a configuration that failed to load would replace it with defaults.
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [deviceLoadError, setDeviceLoadError] = useState<string | null>(null);
   const [statusRefreshKey, setStatusRefreshKey] = useState(0);
   const [activeTab, setActiveTab] = useState('update');
   const [initialLoading, setInitialLoading] = useState(true);
@@ -62,6 +64,7 @@ const Automation: React.FC = () => {
       let enabledRules: NatRule[] = [];
       // Only a complete device and rule read may prune the saved selection.
       let scopeComplete = false;
+      setDeviceLoadError(null);
       try {
         if (api?.device?.getAll) {
           enabledDevices = (await api.device.getAll()).filter((device) => device.enabled);
@@ -73,11 +76,18 @@ const Automation: React.FC = () => {
             .flatMap((result) => (result.status === 'fulfilled' ? result.value : []))
             .filter((rule) => rule.enabled);
           scopeComplete = rulesByDevice.every((result) => result.status === 'fulfilled');
+          const rejectedRules = rulesByDevice.flatMap((result, index) =>
+            result.status === 'rejected'
+              ? `${enabledDevices[index]?.name || enabledDevices[index]?.id || '未知设备'}：${getErrorMessage(result.reason, '读取规则失败')}`
+              : []
+          );
+          if (rejectedRules.length)
+            setDeviceLoadError(`部分设备规则读取失败：${rejectedRules.join('；')}`);
           setDevices(enabledDevices);
           setManagedRules(enabledRules);
         }
-      } catch {
-        // Device list unavailable: the picker shows its empty state; saved config still loads.
+      } catch (error) {
+        setDeviceLoadError(getErrorMessage(error, '读取设备和规则失败'));
       }
 
       try {
@@ -94,30 +104,51 @@ const Automation: React.FC = () => {
         });
         const savedDevices = snapshot.formValues.selectedDevices ?? [];
         const savedRules = snapshot.formValues.managedRuleIds ?? [];
+        const savedScope =
+          snapshot.formValues.managedRuleScope ?? (savedRules.length ? 'selected' : 'all');
         // Disabled devices and rules are not shown and could never be unselected, and the
         // service refuses a batch that names them, so they are dropped and the user asked to save.
-        const keptDevices = scopeComplete
+        let keptDevices = scopeComplete
           ? savedDevices.filter((id) => enabledDevices.some((device) => device.id === id))
           : savedDevices;
-        const keptRules = scopeComplete
-          ? savedRules.filter((id) => enabledRules.some((rule) => rule.id === id))
+        let keptRules = scopeComplete
+          ? savedScope === 'selected'
+            ? savedRules.filter((id) => enabledRules.some((rule) => rule.id === id))
+            : []
           : savedRules;
-        const droppedDevices = savedDevices.length - keptDevices.length;
-        const droppedRules = savedRules.length - keptRules.length;
+        const droppedDevices = Math.max(0, savedDevices.length - keptDevices.length);
+        const droppedRules = Math.max(0, savedRules.length - keptRules.length);
+        const sameScope = (left: string[], right: string[]) =>
+          JSON.stringify([...left].sort()) === JSON.stringify([...right].sort());
+        const scopeChanged =
+          !sameScope(savedDevices, keptDevices) ||
+          !sameScope(savedRules, keptRules) ||
+          snapshot.formValues.managedRuleScope !== savedScope;
+        const normalizedSnapshot: AutomationFormSnapshot = {
+          ...snapshot,
+          formValues: {
+            ...snapshot.formValues,
+            selectedDevices: keptDevices,
+            managedRuleIds: keptRules,
+            managedRuleScope: savedScope,
+          },
+        };
 
         form.resetFields();
-        form.setFieldsValue(snapshot.formValues);
-        setResetSnapshot(snapshot);
+        form.setFieldsValue(normalizedSnapshot.formValues);
+        setResetSnapshot(normalizedSnapshot);
         setEmailNotifyEnabled(snapshot.emailNotifyEnabled);
-        form.setFieldsValue({ selectedDevices: keptDevices, managedRuleIds: keptRules });
         setFormValues(form.getFieldsValue(true) as AutomationFormValues);
         const pruned = droppedDevices > 0 || droppedRules > 0;
-        setHasUnsavedChanges(pruned);
-        setPrunedNotice(
-          pruned
-            ? `已移除 ${droppedDevices} 台已禁用的设备、${droppedRules} 条已禁用或已删除的规则，保存后生效。`
-            : null
-        );
+        setHasUnsavedChanges(pruned || scopeChanged);
+        const notices = [];
+        if (pruned)
+          notices.push(
+            `已移除 ${droppedDevices} 台已禁用的设备、${droppedRules} 条已禁用或已删除的规则`
+          );
+        if (scopeChanged && snapshot.formValues.autoUpdateEnabled && savedScope === 'all')
+          notices.push('自动更新规则范围已切换为所选设备的全部启用规则');
+        setPrunedNotice(notices.length ? `${notices.join('；')}，保存后生效。` : null);
         setLoadError(null);
       } catch (error) {
         setLoadError(getErrorMessage(error, '读取配置失败'));
@@ -129,9 +160,21 @@ const Automation: React.FC = () => {
     void loadData();
   }, [form]);
 
-  const handleSelectionChange = (selectedDevices: string[], managedRuleIds: string[]) => {
-    form.setFieldsValue({ selectedDevices, managedRuleIds });
+  const handleSelectionChange = (
+    selectedDevices: string[],
+    managedRuleIds: string[],
+    managedRuleScope: 'all' | 'selected' = 'all'
+  ) => {
+    form.setFieldsValue({ selectedDevices, managedRuleIds, managedRuleScope });
     setFormValues(form.getFieldsValue(true) as AutomationFormValues);
+    setHasUnsavedChanges(true);
+  };
+
+  const handleAutoUpdateEnabledChange = (enabled: boolean) => {
+    const current = form.getFieldsValue(true) as AutomationFormValues;
+    const nextValues = buildAutomationToggleValues(current, enabled);
+    form.setFieldsValue(nextValues);
+    setFormValues({ ...form.getFieldsValue(true), ...nextValues } as AutomationFormValues);
     setHasUnsavedChanges(true);
   };
 
@@ -163,6 +206,7 @@ const Automation: React.FC = () => {
         const selection = {
           selectedDevices: values.selectedDevices ?? [],
           managedRuleIds: values.managedRuleIds ?? [],
+          managedRuleScope: values.managedRuleScope ?? 'all',
         };
         if (!selection.selectedDevices.length)
           throw new Error('请在“自动更新策略”中勾选至少一台设备。');
@@ -171,7 +215,7 @@ const Automation: React.FC = () => {
           throw new Error(
             `设备 ${empty
               .map((id) => devices.find((device) => device.id === id)?.name || id)
-              .join('、')} 没有勾选任何规则，请勾选规则或取消该设备。`
+              .join('、')} 没有可自动更新的启用规则，请先在规则管理中读取设备规则或取消该设备。`
           );
       }
 
@@ -309,9 +353,12 @@ const Automation: React.FC = () => {
         <AutomationUpdateSection
           devices={devices}
           rules={managedRules}
+          deviceLoadError={deviceLoadError}
           selectedDeviceIds={formValues.selectedDevices || []}
+          managedRuleScope={formValues.managedRuleScope || 'all'}
           managedRuleIds={formValues.managedRuleIds || []}
           onSelectionChange={handleSelectionChange}
+          onAutoUpdateEnabledChange={handleAutoUpdateEnabledChange}
           t={t}
         />
       ),

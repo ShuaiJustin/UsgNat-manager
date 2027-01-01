@@ -11,9 +11,11 @@ import { List, message, Modal, Tag, Typography } from 'antd';
 import {
   assertUpdaterActionSucceeded,
   clearActiveUpdaterModal,
+  formatDownloadProgress,
   isClearUpdateDialogMessage,
   replaceActiveUpdaterModal,
   type DestroyableUpdaterModal,
+  type DownloadStatus,
 } from './update-dialog-state';
 
 const { Text } = Typography;
@@ -43,7 +45,7 @@ type UpdateDialogPayload = {
 
 type UpdaterMessage = {
   event?: 'show-update-dialog' | 'download-progress' | string;
-  data?: UpdateDialogPayload & { percent?: number };
+  data?: UpdateDialogPayload & DownloadStatus;
 };
 
 const getErrorMessage = (error: unknown): string =>
@@ -75,10 +77,10 @@ const UpdateDialog: React.FC = () => {
       }
 
       if (payload.event === 'download-progress') {
-        const percent = payload.data?.percent;
-        if (typeof percent === 'number' && Number.isFinite(percent)) {
+        const content = formatDownloadProgress(payload.data);
+        if (content) {
           message.loading({
-            content: `正在下载更新 ${Math.min(100, Math.max(0, percent)).toFixed(0)}%`,
+            content,
             key: 'update-download',
             duration: 0,
           });
@@ -237,7 +239,7 @@ const UpdateDialog: React.FC = () => {
                       <br />
                       安装前会自动创建数据备份，确保更新安全。
                       <br />
-                      如果下载失败，将自动重试最多 3 次。
+                      网络中断时会自动重试，服务器支持时将从断点继续下载。
                     </Text>
                   </div>
                 </div>

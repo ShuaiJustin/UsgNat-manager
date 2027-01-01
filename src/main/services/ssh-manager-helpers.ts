@@ -81,6 +81,18 @@ const BENIGN_DISCONNECT_PATTERNS = [
   /econnreset/i,
 ];
 
+/** Normalize the low-level socket reset into an actionable message for the UI. */
+export const describeConnectionFailure = (message: string): string => {
+  const normalized = message.replace(/^连接失败:\s*/i, '').trim();
+  if (/econnreset/i.test(normalized)) {
+    return '设备重置了 SSH 连接（ECONNRESET），请检查设备 SSH 服务、会话数和网络稳定性';
+  }
+  return normalized || '未知连接错误';
+};
+
+export const isTransientConnectionFailure = (message: string): boolean =>
+  /econnreset|connection\s+(?:is\s+)?closed|ssh 登录完成前连接已关闭|stream错误/i.test(message);
+
 const CONFIRMATION_PROMPT_PATTERN = /(?:\[[Yy]\/[Nn]\]|\([Yy]\/[Nn]\))\s*:?\s*$/;
 
 export type BatchShellStartupAction = 'wait' | 'nudge-prompt' | 'start-command';

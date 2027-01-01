@@ -47,6 +47,15 @@ type RuntimeState = {
   automationConfig: AutomationConfig;
   monitorConfig: IPMonitorConfig;
 };
+const DEFAULT_AUTOMATION_CONFIG: StoredAutomationConfig = {
+  enabled: true,
+  ipMonitorEnabled: true,
+  autoUpdateEnabled: true,
+  triggerType: 'immediate',
+  selectedDevices: [],
+  managedRuleScope: 'all',
+  managedRuleIds: [],
+};
 let runtimeBeforeMaintenance: RuntimeState | null = null;
 
 const getErrorMessage = (error: unknown, fallback: string): string =>
@@ -142,17 +151,18 @@ const applyStoredConfigurationNow = async (
   if (!type || type === 'all' || type === 'automation') {
     await automationService.stop();
     ipMonitor.stop();
-    const automationConfig: StoredAutomationConfig | null =
+    const storedAutomationConfig: StoredAutomationConfig | null =
       runtimeOverride?.automationConfig ??
       (await configService.getConfig<StoredAutomationConfig>('automation'));
-    if (automationConfig) automationService.updateConfig(automationConfig);
+    const automationConfig = storedAutomationConfig ?? DEFAULT_AUTOMATION_CONFIG;
+    automationService.updateConfig(automationConfig);
     notifier.updateConfig({
       windowsNotifyEnabled: automationConfig?.windowsNotifyEnabled !== false,
       notifyTypes: automationConfig?.notifyTypes ?? ['ipChange', 'updateSuccess', 'updateFailed'],
     });
     const shouldMonitor = runtimeOverride
       ? runtimeOverride.monitoring
-      : automationConfig?.ipMonitorEnabled;
+      : automationConfig.ipMonitorEnabled !== false;
     if (
       shouldMonitor &&
       runtimeOverride &&
@@ -165,7 +175,7 @@ const applyStoredConfigurationNow = async (
         ipMonitor.updateConfig(runtimeOverride.monitorConfig);
         await ipMonitor.start();
       }
-    } else if (shouldMonitor && automationConfig) {
+    } else if (shouldMonitor) {
       await restoreAutomationUnlessMandatory(
         () => customUpdater.isMandatoryUpdateRequired(),
         () =>
@@ -175,6 +185,9 @@ const applyStoredConfigurationNow = async (
               enabled: true,
               autoUpdateEnabled: automationConfig.autoUpdateEnabled === true,
               clientEgressConfirmed: automationConfig.clientEgressConfirmed === true,
+              managedRuleScope:
+                automationConfig.managedRuleScope ??
+                (automationConfig.managedRuleIds?.length ? 'selected' : 'all'),
               managedRuleIds: automationConfig.managedRuleIds ?? [],
               triggerType: automationConfig.triggerType ?? 'immediate',
               selectedDevices: automationConfig.selectedDevices ?? [],

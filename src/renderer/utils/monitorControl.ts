@@ -14,6 +14,7 @@ type SavedAutomationConfig = {
   scheduledTime?: string | null;
   selectedDevices?: string[];
   clientEgressConfirmed?: boolean;
+  managedRuleScope?: 'all' | 'selected';
   managedRuleIds?: string[];
   windowsNotifyEnabled?: boolean;
   notifyTypes?: string[];
@@ -45,16 +46,18 @@ type MonitorControlApi = {
 };
 
 const shouldUseAutomationMonitor = (savedConfig?: SavedAutomationConfig | null): boolean =>
-  !!savedConfig && savedConfig.ipMonitorEnabled !== false;
+  savedConfig?.ipMonitorEnabled !== false;
 
 export const buildAutomationMonitorStartConfig = (savedConfig?: SavedAutomationConfig | null) => ({
   enabled: true,
-  autoUpdateEnabled: savedConfig?.autoUpdateEnabled ?? false,
+  autoUpdateEnabled: savedConfig?.autoUpdateEnabled ?? true,
   triggerType: savedConfig?.triggerType ?? 'immediate',
   delayMinutes: savedConfig?.delayMinutes ?? 5,
   scheduledTime: savedConfig?.scheduledTime ?? null,
   selectedDevices: savedConfig?.selectedDevices ?? [],
   clientEgressConfirmed: savedConfig?.clientEgressConfirmed === true,
+  managedRuleScope:
+    savedConfig?.managedRuleScope ?? (savedConfig?.managedRuleIds?.length ? 'selected' : 'all'),
   managedRuleIds: savedConfig?.managedRuleIds ?? [],
   windowsNotifyEnabled: savedConfig?.windowsNotifyEnabled !== false,
   notifyTypes: savedConfig?.notifyTypes ?? ['ipChange', 'updateSuccess', 'updateFailed'],
@@ -106,7 +109,10 @@ export const stopMonitoringService = async (api: MonitorControlApi): Promise<Ipc
     ? await api.automation.getStatus<AutomationStatus>()
     : null;
 
-  if ((status?.isMonitoring || shouldUseAutomationMonitor(savedConfig)) && api.automation?.stop) {
+  if (
+    (status?.isMonitoring || (savedConfig !== null && shouldUseAutomationMonitor(savedConfig))) &&
+    api.automation?.stop
+  ) {
     return api.automation.stop();
   }
 

@@ -27,7 +27,6 @@ import {
   createInstallerLaunchArgs,
   createUpdatePolicySignaturePayload,
   createUpdateSignaturePayload,
-  closeAndDeleteFile,
   createSetupInstallerFileName,
   ensureUpdateBackup,
   getUpdateCheckIntervalMs,
@@ -375,7 +374,7 @@ test('createSetupInstallerFileName uses the expected installer naming pattern', 
   assert.equal(createSetupInstallerFileName('1.2.3'), 'USG-NAT-Manager-Setup-1.2.3.exe');
 });
 
-test('download progress reports only when the integer percentage changes', () => {
+test('download progress coalesces rapid chunks in the same percentage', () => {
   const updates: Array<{ percent: number; transferred: number; total: number }> = [];
   const report = createDownloadProgressReporter((progress) => updates.push(progress));
 
@@ -390,6 +389,36 @@ test('download progress reports only when the integer percentage changes', () =>
     { percent: 1, transferred: 10, total: 1000 },
     { percent: 100, transferred: 1000, total: 1000 },
   ]);
+});
+
+test('slow transfers refresh speed and retry state even within one percentage point', () => {
+  const updates: updaterHelpers.DownloadProgress[] = [];
+  let now = 0;
+  const report = createDownloadProgressReporter(
+    (progress) => updates.push(progress),
+    () => now
+  );
+  report(0, 1_000_000);
+  now = 1000;
+  report(512, 1_000_000);
+  assert.equal(updates.at(-1)?.bytesPerSecond, 512);
+  report(512, 1_000_000, 'reconnecting');
+  assert.equal(updates.at(-1)?.phase, 'reconnecting');
+  report(513, 1_000_000);
+  assert.equal(updates.at(-1)?.transferred, 513);
+});
+
+test('only official repository API assets may redirect to the GitHub release CDN', () => {
+  const api = 'https://api.github.com/repos/ShuaiJustin/UsgNat-manager/releases';
+  const target = 'https://release-assets.githubusercontent.com/file';
+  assert.doesNotThrow(() => assertSafeUpdateRedirect(api + '/assets/42', target));
+  for (const source of [
+    api + '/latest',
+    api + '/assets/42/other',
+    api.replace('ShuaiJustin', 'other') + '/assets/42',
+  ]) {
+    assert.throws(() => assertSafeUpdateRedirect(source, target), /不安全/);
+  }
 });
 
 test('download progress ignores unknown totals', () => {
@@ -487,7 +516,7 @@ test('parseUpdateVersionInfo rejects incomplete or malformed installer manifests
   }
 });
 
-test('parseVerifiedUpdateVersionInfo rejects tampered metadata before download', () => {
+const signedTestManifest = () => {
   const keys = generateKeyPairSync('ed25519');
   const asset = { ...validVersionInfo.files.full };
   asset.signature = sign(
@@ -502,6 +531,124 @@ test('parseVerifiedUpdateVersionInfo rejects tampered metadata before download',
     keys.privateKey
   ).toString('base64');
 
+  return { manifest, keys };
+};
+
+test('GitHub metadata provides IDs only for the selected signed version, filename and size', () => {
+  const { githubAssetUrl, GITHUB_RELEASES_API } = updaterHelpers;
+  const setup = {
+    id: 42,
+    name: 'USG-NAT-Manager-Setup-1.2.3.exe',
+    size: 123,
+    url: 'https://example.com/setup',
+  };
+  const release = { tag_name: 'v1.2.3', assets: [{ name: 'latest.json', id: 27 }, setup] };
+  assert.equal(githubAssetUrl(release), GITHUB_RELEASES_API + '/assets/27');
+  assert.equal(githubAssetUrl(release, validVersionInfo), GITHUB_RELEASES_API + '/assets/42');
+  assert.throws(
+    () => githubAssetUrl({ ...release, tag_name: 'v1.2.4' }, validVersionInfo),
+    /版本不匹配/
+  );
+  for (const change of [
+    { id: '../42' },
+    { id: 0 },
+    { id: 1.2 },
+    { size: 124 },
+    { name: 'Portable.exe' },
+  ]) {
+    assert.throws(
+      () => githubAssetUrl({ ...release, assets: [{ ...setup, ...change }] }, validVersionInfo),
+      /文件不匹配/
+    );
+  }
+});
+
+test('only network errors at the default source enable signed API fallback, and a bad hash is terminal', async (t) => {
+  const { manifest, keys } = signedTestManifest();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'usg-api-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { GITHUB_RELEASES_API: api, UpdateNetworkError } = updaterHelpers;
+  const primary = DEFAULT_UPDATE_SERVER_URLS[0];
+  const calls: string[] = [];
+  const downloads: string[] = [];
+  let badSignature = false;
+  const fetch = async (
+    url: string,
+    _agent: string,
+    _count: number,
+    _resolver: unknown,
+    accept?: string
+  ) => {
+    calls.push(url);
+    if (url === api + '/latest')
+      return JSON.stringify({
+        tag_name: 'v1.2.3',
+        assets: [
+          { name: 'latest.json', id: 11 },
+          { name: 'USG-NAT-Manager-Setup-1.2.3.exe', id: 12, size: 123 },
+        ],
+      });
+    if (url === api + '/assets/11') {
+      assert.equal(accept, 'application/octet-stream');
+      return JSON.stringify(manifest);
+    }
+    if (badSignature) return JSON.stringify({ ...manifest, mandatory: true });
+    throw new UpdateNetworkError('network');
+  };
+  const dependencies: Record<string, unknown> = {
+    electron: { app: { getVersion: () => '1.0.0' } },
+    '../runtime-mode': { isDevMode: () => false },
+    './logger': { logger: { info: async () => {}, warning: async () => {} } },
+    './custom-updater-helpers': {
+      ...updaterHelpers,
+      fetchUpdateManifest: fetch,
+      UPDATE_SIGNING_PUBLIC_KEY: keys.publicKey,
+    },
+    './update-download': {
+      downloadInstaller: async ({ url, filePath }: { url: string; filePath: string }) => {
+        downloads.push(url);
+        fs.writeFileSync(filePath, Buffer.alloc(123));
+      },
+    },
+    fs,
+    path,
+    crypto: await import('node:crypto'),
+  };
+  const service = {} as {
+    customUpdater: {
+      fetchFromServer: (url: string) => Promise<UpdateVersionInfo>;
+      downloadAndVerify: (info: UpdateVersionInfo) => Promise<void>;
+      downloadDirectoryPath: string;
+    };
+  };
+  const code = ts.transpileModule(
+    fs.readFileSync(new URL('./custom-updater.ts', import.meta.url), 'utf8'),
+    { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }
+  );
+  vm.runInNewContext(code.outputText, {
+    exports: service,
+    process: { env: {} },
+    require: (id: string) => dependencies[id] ?? {},
+  });
+  const updater = service.customUpdater;
+  await assert.rejects(updater.fetchFromServer('https://example.org/latest.json'), /network/);
+  assert.deepEqual(calls, ['https://example.org/latest.json']);
+  calls.length = 0;
+  badSignature = true;
+  await assert.rejects(updater.fetchFromServer(primary), /策略签名/);
+  assert.deepEqual(calls, [primary]);
+  calls.length = 0;
+  badSignature = false;
+  const verified = await updater.fetchFromServer(primary);
+  assert.deepEqual(calls, [primary, api + '/latest', api + '/assets/11']);
+  updater.downloadDirectoryPath = dir;
+  await assert.rejects(updater.downloadAndVerify(verified), /SHA-256/);
+  assert.deepEqual(downloads, [api + '/assets/12']);
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test('parseVerifiedUpdateVersionInfo rejects tampered metadata before download', () => {
+  const { manifest, keys } = signedTestManifest();
   assert.deepEqual(parseVerifiedUpdateVersionInfo(manifest, keys.publicKey), manifest);
   assert.throws(
     () => parseVerifiedUpdateVersionInfo({ ...manifest, version: '1.2.4' }, keys.publicKey),
@@ -755,18 +902,6 @@ test('ensureUpdateBackup blocks installation when backup creation fails', async 
     }),
     /更新前备份失败.*disk full/
   );
-});
-
-test('closeAndDeleteFile waits for stream close and removes the partial download', async (t) => {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'usg-update-download-'));
-  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
-  const filePath = path.join(tempDir, 'setup.exe');
-  const stream = fs.createWriteStream(filePath);
-  stream.write('partial download');
-
-  await closeAndDeleteFile(stream, filePath);
-
-  assert.equal(fs.existsSync(filePath), false);
 });
 
 test('withUnverifiedDownloadCleanup removes a file when post-download validation fails', async (t) => {

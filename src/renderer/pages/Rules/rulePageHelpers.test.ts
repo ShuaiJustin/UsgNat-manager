@@ -3,6 +3,8 @@ import test from 'node:test';
 
 import {
   buildRulesCsv,
+  compareIPv4,
+  compareNatPort,
   resolveActiveRuleDeviceId,
   resolveCurrentRuleDevice,
   shouldShowRuleBatchActions,
@@ -106,4 +108,11 @@ test('pending changes count everything a push would change on the device', async
   );
   assert.equal(isPendingState('localDisabled'), false);
   assert.equal(isPendingState('deviceOnly'), true);
+});
+
+test('rule table sort helpers order IP addresses and port ranges numerically', () => {
+  assert.ok(compareIPv4('10.0.0.2', '10.0.0.10') < 0);
+  assert.ok(compareIPv4('192.168.1.20', '192.168.1.3') > 0);
+  assert.ok(compareNatPort('80', '443') < 0);
+  assert.ok(compareNatPort('20000-20053', '20000') > 0);
 });

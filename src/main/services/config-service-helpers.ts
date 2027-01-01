@@ -239,6 +239,12 @@ export const assertStoredConfiguration = (type: string, data: unknown): void => 
       data.scheduledTime === undefined
     )
       throw new Error('自动化定时时间不能为空');
+    if (
+      data.managedRuleScope !== undefined &&
+      data.managedRuleScope !== 'all' &&
+      data.managedRuleScope !== 'selected'
+    )
+      throw new Error('自动化规则范围无效');
     strings('selectedDevices');
     strings('managedRuleIds');
     strings('checkSources', [

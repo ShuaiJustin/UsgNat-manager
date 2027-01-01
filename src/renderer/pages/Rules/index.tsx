@@ -19,6 +19,8 @@ import { createTablePagination } from '@/utils/tablePagination';
 import RuleModal from './RuleModal';
 import {
   buildRulesCsv,
+  compareIPv4,
+  compareNatPort,
   countPendingChanges,
   isPendingState,
   resolveActiveRuleDeviceId,
@@ -206,6 +208,8 @@ const Rules: React.FC = () => {
       title: t('rules.ruleName'),
       dataIndex: 'ruleName',
       key: 'ruleName',
+      sorter: (left, right) =>
+        left.ruleName.localeCompare(right.ruleName, 'zh-CN', { numeric: true }),
       render: (name: string, record) => (
         <Space size={4} wrap>
           <span>{name}</span>
@@ -218,32 +222,42 @@ const Rules: React.FC = () => {
       title: t('rules.protocol'),
       dataIndex: 'protocol',
       key: 'protocol',
+      sorter: (left, right) => left.protocol.localeCompare(right.protocol),
       render: (protocol: NatRule['protocol']) => <Tag color="blue">{protocol}</Tag>,
     },
     {
       title: t('rules.globalIP'),
       dataIndex: 'globalIp',
       key: 'globalIp',
+      sorter: (left, right) => compareIPv4(left.globalIp, right.globalIp),
     },
     {
       title: t('rules.globalPort'),
       dataIndex: 'globalPort',
       key: 'globalPort',
+      sorter: (left, right) => compareNatPort(left.globalPort, right.globalPort),
     },
     {
       title: t('rules.insideIP'),
       dataIndex: 'insideIp',
       key: 'insideIp',
+      sorter: (left, right) => compareIPv4(left.insideIp, right.insideIp),
     },
     {
       title: t('rules.insidePort'),
       dataIndex: 'insidePort',
       key: 'insidePort',
+      sorter: (left, right) => compareNatPort(left.insidePort, right.insidePort),
     },
     {
       title: '状态',
       key: 'syncState',
       width: 190,
+      sorter: (left, right) => {
+        const leftState = left.syncState || (left.enabled ? 'enabled' : 'disabled');
+        const rightState = right.syncState || (right.enabled ? 'enabled' : 'disabled');
+        return leftState.localeCompare(rightState, 'zh-CN');
+      },
       render: (_, record) =>
         record.syncState ? (
           <Tag color={SYNC_STATE_META[record.syncState].color}>

@@ -8,7 +8,11 @@ type LiveStatus = {
   lastAppliedIP?: string | null;
   needsAttention?: boolean;
   attentionReason?: string | null;
-  config?: { autoUpdateEnabled?: boolean; managedRuleIds?: string[] };
+  config?: {
+    autoUpdateEnabled?: boolean;
+    managedRuleScope?: 'all' | 'selected';
+    managedRuleIds?: string[];
+  };
 };
 
 const POLL_MS = 10000;
@@ -91,6 +95,13 @@ const AutomationStatusBanner: React.FC<{ refreshKey?: number }> = ({ refreshKey 
     );
 
   const synced = status.lastAppliedIP && status.lastAppliedIP === status.currentIP;
+  const explicitRuleScope =
+    status.config?.managedRuleScope === 'selected' ||
+    (!status.config?.managedRuleScope && Boolean(status.config?.managedRuleIds?.length));
+  const managedRuleLabel =
+    explicitRuleScope && status.config?.managedRuleIds?.length
+      ? `${status.config.managedRuleIds.length} 条规则`
+      : '全部启用规则';
   return (
     <Alert
       type={synced ? 'success' : 'info'}
@@ -100,7 +111,7 @@ const AutomationStatusBanner: React.FC<{ refreshKey?: number }> = ({ refreshKey 
         status.isUpdating
           ? `正在更新规则到 ${ip}…`
           : synced
-            ? `自动更新运行中：${status.config.managedRuleIds?.length ?? 0} 条规则已指向 ${ip}`
+            ? `自动更新运行中：${managedRuleLabel}已指向 ${ip}`
             : `自动更新运行中：当前公网 IP ${ip}`
       }
     />

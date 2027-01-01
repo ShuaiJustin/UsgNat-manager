@@ -78,6 +78,7 @@ type AutomationConfigPayload = {
   scheduledTime?: string | null;
   selectedDevices?: string[];
   clientEgressConfirmed?: boolean;
+  managedRuleScope?: 'all' | 'selected';
   managedRuleIds?: string[];
   backupOptions?: string[];
   backupKeepCount?: number;

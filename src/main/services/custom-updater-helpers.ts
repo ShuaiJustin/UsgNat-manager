@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { verify, type KeyLike } from 'node:crypto';
 import type { EventEmitter } from 'node:events';
-import { existsSync, unlinkSync, type WriteStream } from 'node:fs';
+import { existsSync, unlinkSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -54,25 +54,41 @@ export type DownloadProgress = {
   percent: number;
   transferred: number;
   total: number;
+  bytesPerSecond?: number;
+  phase?: 'reconnecting' | 'verifying';
 };
 
 export const createDownloadProgressReporter = (
-  report: (progress: DownloadProgress) => void
-): ((transferred: number, total: number) => void) => {
+  report: (progress: DownloadProgress) => void,
+  now = Date.now
+) => {
   let lastPercent = -1;
+  let lastPhase: DownloadProgress['phase'];
+  let sampleTime = now();
+  let sampleBytes = 0;
+  let speed: number | undefined;
 
-  return (transferred, total) => {
-    if (total <= 0) {
-      return;
-    }
-
+  return (transferred: number, total: number, phase?: DownloadProgress['phase']) => {
+    if (total <= 0) return;
     const percent = Math.min(100, Math.max(0, Math.floor((transferred / total) * 100)));
-    if (percent === lastPercent) {
+    const time = now();
+    const elapsed = time - sampleTime;
+    if (transferred < sampleBytes || elapsed >= 1000) {
+      speed =
+        transferred < sampleBytes
+          ? undefined
+          : Math.round(((transferred - sampleBytes) * 1000) / elapsed);
+      sampleTime = time;
+      sampleBytes = transferred;
+    } else if (percent === lastPercent && phase === lastPhase) {
       return;
     }
-
     lastPercent = percent;
-    report({ percent, transferred, total });
+    lastPhase = phase;
+    const progress: DownloadProgress = { percent, transferred, total };
+    if (phase) progress.phase = phase;
+    else if (speed !== undefined) progress.bytesPerSecond = speed;
+    report(progress);
   };
 };
 
@@ -264,6 +280,11 @@ export const assertSafeUpdateRedirect = (sourceUrl: string, targetUrl: string): 
     ((source.hostname === 'github.com' &&
       /^\/[^/]+\/[^/]+\/releases\/(?:download|latest\/download)\//.test(source.pathname) &&
       target.hostname === 'release-assets.githubusercontent.com') ||
+      (source.hostname === 'api.github.com' &&
+        /^\/repos\/ShuaiJustin\/UsgNat-manager\/releases\/assets\/[1-9]\d*$/.test(
+          source.pathname
+        ) &&
+        target.hostname === 'release-assets.githubusercontent.com') ||
       (source.hostname === 'release-assets.githubusercontent.com' &&
         target.hostname === 'release-assets.githubusercontent.com'));
 
@@ -316,14 +337,14 @@ export const readUpdateManifestResponse = (
       chunks.push(buffer);
     });
 
-    response.once('aborted', () => fail(new Error('版本信息响应中断')));
+    response.once('aborted', () => fail(new UpdateNetworkError('版本信息响应中断')));
     response.once('error', fail);
     response.once('end', () => {
       if (isSettled) {
         return;
       }
       if (!response.complete) {
-        fail(new Error('版本信息响应不完整'));
+        fail(new UpdateNetworkError('版本信息响应不完整'));
         return;
       }
 
@@ -403,31 +424,6 @@ export const ensureUpdateBackup = async <T>(createBackup: () => Promise<T>): Pro
     throw new Error(`更新前备份失败，已取消安装: ${message}`);
   }
 };
-
-export const closeAndDeleteFile = (
-  stream: Pick<WriteStream, 'closed' | 'destroy' | 'once'>,
-  filePath: string
-): Promise<void> =>
-  new Promise((resolve, reject) => {
-    const removeFile = () => {
-      try {
-        if (existsSync(filePath)) {
-          unlinkSync(filePath);
-        }
-        resolve();
-      } catch (error: unknown) {
-        reject(error);
-      }
-    };
-
-    if (stream.closed) {
-      removeFile();
-      return;
-    }
-
-    stream.once('close', removeFile);
-    stream.destroy();
-  });
 
 export const withUnverifiedDownloadCleanup = async <T>(
   filePath: string,
@@ -542,43 +538,118 @@ export const buildLatestVersionApiUrl = (serverUrl: string): string => {
     : new URL('api/versions/latest', ensureTrailingSlash(serverUrl)).href;
 };
 
-// Bounded redirects and a 1 MiB body limit keep manifest requests small.
+export class UpdateNetworkError extends Error {
+  status?: number;
+}
+
+export type UpdateAgentResolver = (
+  url: string,
+  signal?: globalThis.AbortSignal
+) => Promise<http.Agent | undefined>;
+
+// Re-evaluate PAC for every hop. Never reuse a redirect URL on a later retry.
+export const requestUpdate = async (
+  url: string,
+  headers: http.OutgoingHttpHeaders,
+  resolveAgent?: UpdateAgentResolver,
+  signal?: globalThis.AbortSignal,
+  redirectCount = 0
+): Promise<{ response: IncomingMessage; url: string }> => {
+  assertSafeUpdateRedirect(url, url);
+  for (;;) {
+    const agent = await resolveAgent?.(url, signal);
+    signal?.throwIfAborted();
+    const client = new URL(url).protocol === 'https:' ? https : http;
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = client.get(url, { agent, headers, signal }, (res) => {
+        clearTimeout(deadline);
+        resolve(res);
+      });
+      const timeout = () => req.destroy(new UpdateNetworkError('更新请求超时'));
+      const deadline = setTimeout(timeout, signal ? 15000 : 10000);
+      req.setTimeout(signal ? 20000 : 10000, timeout);
+      req.once('error', (error: Error & { code?: string }) => {
+        clearTimeout(deadline);
+        const temporary = [
+          'ENOTFOUND',
+          'EAI_AGAIN',
+          'ECONNREFUSED',
+          'ECONNRESET',
+          'ETIMEDOUT',
+          'EHOSTUNREACH',
+          'ENETUNREACH',
+          'EPIPE',
+          'ECONNABORTED',
+        ];
+        reject(
+          temporary.includes(error.code ?? '') ? new UpdateNetworkError(error.message) : error
+        );
+      });
+    });
+    const status = response.statusCode ?? 0;
+    if ([301, 302, 303, 307, 308].includes(status)) {
+      response.destroy();
+      if (!response.headers.location) throw new Error('重定向缺少 location 头');
+      if (++redirectCount > 5) throw new Error('重定向次数超过限制');
+      const target = new URL(response.headers.location, url).href;
+      assertSafeUpdateRedirect(url, target);
+      url = target;
+      continue;
+    }
+    if ([403, 404, 408, 429, 500, 502, 503, 504].includes(status)) {
+      response.destroy();
+      const error = new UpdateNetworkError(`服务器返回错误: ${status}`);
+      error.status = status;
+      throw error;
+    }
+    return { response, url };
+  }
+};
+
 export const fetchUpdateManifest = async (
   url: string,
   userAgent: string,
   redirectCount = 0,
-  resolveAgent?: (url: string) => Promise<http.Agent | undefined>
+  resolveAgent?: UpdateAgentResolver,
+  accept = 'application/json'
 ): Promise<string> => {
-  const agent = await resolveAgent?.(url);
-  return new Promise((resolve, reject) => {
-    const parsedUrl = new URL(url);
-    const client = parsedUrl.protocol === 'https:' ? https : http;
-    const req = client.get(parsedUrl, { agent, headers: { 'User-Agent': userAgent } }, (res) => {
-      if ([301, 302, 303, 307, 308].includes(res.statusCode ?? 0)) {
-        res.once('error', reject);
-        res.resume();
-        try {
-          if (!res.headers.location) throw new Error('重定向缺少 location 头');
-          if (redirectCount >= 5) throw new Error('重定向次数超过限制');
-          const target = new URL(res.headers.location, parsedUrl).href;
-          assertSafeUpdateRedirect(url, target);
-          resolve(fetchUpdateManifest(target, userAgent, redirectCount + 1, resolveAgent));
-        } catch (error) {
-          reject(error);
-        }
-        return;
-      }
-      if (res.statusCode !== 200) {
-        res.once('error', reject);
-        res.resume();
-        reject(new Error(`服务器返回错误: ${res.statusCode}`));
-        return;
-      }
-      readUpdateManifestResponse(res, 1024 * 1024).then(resolve, reject);
-    });
-    req.once('error', reject);
-    req.setTimeout(10000, () => req.destroy(new Error('请求超时')));
-  });
+  const { response } = await requestUpdate(
+    url,
+    { 'User-Agent': userAgent, Accept: accept },
+    resolveAgent,
+    undefined,
+    redirectCount
+  );
+  if (response.statusCode !== 200) {
+    response.destroy();
+    throw new Error(`服务器返回错误: ${response.statusCode}`);
+  }
+  return readUpdateManifestResponse(response, 1024 * 1024);
+};
+
+export const GITHUB_RELEASES_API =
+  'https://api.github.com/repos/ShuaiJustin/UsgNat-manager/releases';
+
+// Only take numeric IDs from GitHub metadata. The tag and Setup size must match the signed manifest.
+export const githubAssetUrl = (release: unknown, info?: UpdateVersionInfo): string => {
+  const name = info ? createSetupInstallerFileName(info.version) : 'latest.json';
+  if (
+    !isRecord(release) ||
+    !Array.isArray(release.assets) ||
+    (info && release.tag_name !== `v${info.version}`)
+  ) {
+    throw new Error('GitHub 发布版本不匹配');
+  }
+  const asset: unknown = release.assets.find((item) => isRecord(item) && item.name === name);
+  if (
+    !isRecord(asset) ||
+    !Number.isSafeInteger(asset.id) ||
+    Number(asset.id) <= 0 ||
+    (info && asset.size !== info.files.full.size)
+  ) {
+    throw new Error('GitHub 更新文件不匹配');
+  }
+  return `${GITHUB_RELEASES_API}/assets/${asset.id}`;
 };
 
 export const resolveUpdateAssetUrl = (assetUrl: string, serverUrl: string): string => {

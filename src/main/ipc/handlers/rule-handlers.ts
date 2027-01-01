@@ -12,6 +12,10 @@ import { notifier } from '../../services/notifier';
 import { prisma } from '../../services/prisma-client';
 import { natSaveState } from '../../services/nat-save-state';
 import { sshManager } from '../../services/ssh-manager';
+import {
+  describeConnectionFailure,
+  isTransientConnectionFailure,
+} from '../../services/ssh-manager-helpers';
 import { mandatoryUpdateBusinessGate } from '../../services/mandatory-update-business-gate';
 import {
   assertNoNatEndpointConflicts,
@@ -104,18 +108,37 @@ const ensureConnected = async (device: Device) => {
     privateKey: credential.privateKey,
     passphrase: credential.passphrase,
   });
-  if (!result.success) throw new Error('连接失败: ' + result.message);
+  if (!result.success) throw new Error(`连接失败: ${describeConnectionFailure(result.message)}`);
 };
 const readDeviceRules = async (device: Device): Promise<ParsedNatRule[]> => {
-  await ensureConnected(device);
-  const result = await sshManager.executeCommand(
-    device.id,
-    'display current-configuration | include nat server'
-  );
-  if (!result.success) throw new Error('设备配置读取失败: ' + (result.error || '未知错误'));
-  const rules = usgParser.parseNatServerSnapshot(result.output, result.complete === true);
-  deviceRuleSnapshots.set(device.id, deviceIdentity(device), rules);
-  return rules;
+  let lastError = '未知错误';
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await ensureConnected(device);
+      const result = await sshManager.executeCommand(
+        device.id,
+        'display current-configuration | include nat server'
+      );
+      if (!result.success || result.complete !== true) {
+        lastError = result.error || '设备返回的数据不完整';
+      } else {
+        const rules = usgParser.parseNatServerSnapshot(result.output, true);
+        deviceRuleSnapshots.set(device.id, deviceIdentity(device), rules);
+        return rules;
+      }
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : String(error);
+    }
+
+    if (attempt === 0 && isTransientConnectionFailure(lastError)) {
+      // A read is idempotent. Reconnect once after a stale SSH socket is reset by VRP.
+      await sshManager.disconnect(device.id);
+      continue;
+    }
+    break;
+  }
+
+  throw new Error(`设备配置读取失败: ${describeConnectionFailure(lastError)}`);
 };
 const withDevice = async <T>(
   deviceId: string,

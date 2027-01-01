@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   getAutomationFieldTab,
   getDevicesWithoutManagedRules,
+  resolveManagedRuleSelection,
   toggleManagedDevice,
 } from './automationSelection.ts';
 
@@ -21,12 +22,38 @@ test('checking a device selects all its rules and unchecking removes only its ru
   );
 });
 
+test('all-rule scope keeps every rule selected and only becomes explicit when one is excluded', () => {
+  assert.deepEqual(
+    resolveManagedRuleSelection({
+      allRuleIds: ['a', 'b', 'c'],
+      currentDeviceRuleIds: ['a', 'b'],
+      nextDeviceRuleIds: ['a'],
+    }),
+    { managedRuleIds: ['c', 'a'], managedRuleScope: 'selected' }
+  );
+  assert.deepEqual(
+    resolveManagedRuleSelection({
+      allRuleIds: ['a', 'b', 'c'],
+      currentDeviceRuleIds: ['a', 'b'],
+      nextDeviceRuleIds: ['a', 'b'],
+    }),
+    { managedRuleIds: [], managedRuleScope: 'all' }
+  );
+});
+
 test('selected devices without any managed rule are reported', () => {
   assert.deepEqual(
     getDevicesWithoutManagedRules({ selectedDevices: ['a', 'b'], managedRuleIds: ['a1'] }, [
       { id: 'a1', deviceId: 'a' },
       { id: 'b1', deviceId: 'b' },
     ]),
+    ['b']
+  );
+  assert.deepEqual(
+    getDevicesWithoutManagedRules(
+      { selectedDevices: ['a', 'b'], managedRuleIds: [], managedRuleScope: 'all' },
+      [{ id: 'a1', deviceId: 'a' }]
+    ),
     ['b']
   );
 });

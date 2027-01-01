@@ -14,6 +14,7 @@ import {
   isCliPromptReady,
   isDevicePromptReady,
   describeCommandTimeout,
+  describeConnectionFailure,
   describeHostKeyRejection,
   isHostKeyRejection,
   isValidHostKeyReplacement,
@@ -266,7 +267,7 @@ export class SSHManager extends EventEmitter {
             success: false,
             message: isHostKeyRejection(err)
               ? describeHostKeyRejection(hostKey)
-              : `连接失败: ${err.message}`,
+              : `连接失败: ${describeConnectionFailure(err.message)}`,
             error: err,
             hostKey,
           });
@@ -365,7 +366,7 @@ export class SSHManager extends EventEmitter {
               success: false,
               message: isHostKeyRejection(err)
                 ? describeHostKeyRejection(hostKey)
-                : `连接失败: ${err.message}`,
+                : `连接失败: ${describeConnectionFailure(err.message)}`,
               error: err,
               hostKey,
             });

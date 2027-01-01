@@ -89,3 +89,30 @@ export const countPendingChanges = (comparison: {
 
 export const isPendingState = (state?: RuleRowSyncState): boolean =>
   state === 'deviceOnly' || (!!state && PENDING_STATES.includes(state));
+
+const compareNaturalText = (left: unknown, right: unknown): number =>
+  String(left ?? '').localeCompare(String(right ?? ''), 'zh-CN', {
+    numeric: true,
+    sensitivity: 'base',
+  });
+
+export const compareIPv4 = (left: string, right: string): number => {
+  const leftParts = left.split('.').map((part) => Number(part));
+  const rightParts = right.split('.').map((part) => Number(part));
+  for (let index = 0; index < 4; index += 1) {
+    const difference = (leftParts[index] ?? -1) - (rightParts[index] ?? -1);
+    if (difference !== 0) return difference;
+  }
+  return compareNaturalText(left, right);
+};
+
+export const compareNatPort = (left: string, right: string): number => {
+  const bounds = (value: string) => value.split('-').map((part) => Number(part) || 0);
+  const leftBounds = bounds(left);
+  const rightBounds = bounds(right);
+  const firstDifference = (leftBounds[0] ?? 0) - (rightBounds[0] ?? 0);
+  if (firstDifference !== 0) return firstDifference;
+  const secondDifference =
+    (leftBounds[1] ?? leftBounds[0] ?? 0) - (rightBounds[1] ?? rightBounds[0] ?? 0);
+  return secondDifference || compareNaturalText(left, right);
+};

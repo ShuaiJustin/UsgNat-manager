@@ -35,6 +35,8 @@ function fixture(
     credentialMissing?: boolean;
     natReadFailure?: { at: number; error: string };
     wanIP?: string;
+    secondaryIP?: string;
+    extraDeviceWanIP?: string;
     wanReader?: boolean;
     ruleName?: string;
     addSyntax?: 'direct-name' | 'name-keyword' | 'endpoint';
@@ -56,6 +58,10 @@ function fixture(
     noReverse: false,
   };
   const other = { ...rule, id: 'unmanaged', ruleName: 'other', globalPort: '81' };
+  const extraRule = options.extraDevice
+    ? { ...rule, id: 'managed-extra', deviceId: 'extra-device', ruleName: 'api', globalPort: '82' }
+    : null;
+  const allRules = extraRule ? [rule, other, extraRule] : [rule, other];
   let observed = [rule, other]
     .map((r) =>
       usgParser.generateNatServerCommand({
@@ -129,7 +135,7 @@ function fixture(
       return true;
     },
     async disconnect() {},
-    async executeCommand(_id: string, command: string) {
+    async executeCommand(id: string, command: string) {
       reads.push(command);
       if (command.includes('display saved-configuration'))
         return { success: true, complete: true, output: persisted };
@@ -144,8 +150,10 @@ function fixture(
           success: true,
           complete: true,
           output: `Interface IP Address/Mask Physical Protocol
-Dialer0 ${options.wanIP ?? monitor.currentIP}/32 up up(s)
-GigabitEthernet0/0/1 192.168.1.1/24 up up`,
+Dialer0 ${(id === 'extra-device' ? options.extraDeviceWanIP : options.wanIP) ?? monitor.currentIP}/32 up up(s)
+GigabitEthernet0/0/1 192.168.1.1/24 up up${
+            options.secondaryIP ? `\nGigabitEthernet0/0/2 ${options.secondaryIP}/32 up up` : ''
+          }`,
         };
       if (
         command.includes('include nat server') &&
@@ -299,7 +307,7 @@ GigabitEthernet0/0/1 192.168.1.1/24 up up`,
         natRule: {
           findMany: async ({ where }: any) => {
             ruleReads++;
-            return [rule, other].filter(
+            return allRules.filter(
               (r) =>
                 r.enabled &&
                 !(options.ruleDisabledAfterPreflight && ruleReads > 1 && r.id === 'managed') &&
@@ -435,12 +443,24 @@ GigabitEthernet0/0/1 192.168.1.1/24 up up`,
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
-test('detected IP updates require a managed rule scope', async () => {
+test('detected IP updates include every enabled rule when no manual rule scope is saved', async () => {
   const f = fixture();
   f.service.updateConfig({ ...f.config, managedRuleIds: [] });
-  const empty = await f.service.manualUpdate();
-  assert.equal(empty?.success, false);
-  assert.match(empty.error, /受管规则/);
+  const result = await f.service.manualUpdate();
+  assert.equal(result?.success, true);
+  assert.deepEqual(Array.from(f.databaseWrites[0].where.id.in), ['managed', 'unmanaged']);
+});
+
+test('all-rule scope keeps newly discovered enabled rules in the write set', async () => {
+  const f = fixture();
+  f.service.updateConfig({
+    ...f.config,
+    managedRuleScope: 'all',
+    managedRuleIds: ['managed'],
+  });
+  const result = await f.service.manualUpdate();
+  assert.equal(result?.success, true);
+  assert.deepEqual(Array.from(f.databaseWrites[0].where.id.in), ['managed', 'unmanaged']);
 });
 
 test('manual result preserves device failure and successful writes are strictly scoped', async () => {
@@ -629,7 +649,7 @@ test('stopping during the delayed refresh prevents the completed observation fro
   assert.equal(f.databaseWrites.length, 0);
 });
 
-test('a delayed automatic write blocked by the interface check leaves an actionable log', async () => {
+test('a delayed automatic write blocked by the WAN route check leaves an actionable log', async () => {
   const f = fixture({ wanIP: '9.9.9.9' });
   await f.service.start({
     ...f.config,
@@ -639,7 +659,7 @@ test('a delayed automatic write blocked by the interface check leaves an actiona
   await f.drain();
   await f.advance(300000);
   assert.equal(f.mutations.length, 0);
-  assert.ok(f.logs.some((entry) => /不在设备/.test(entry.message)));
+  assert.ok(f.logs.some((entry) => /WAN公网IP.*不一致/.test(entry.message)));
   await f.service.stop();
 });
 
@@ -871,7 +891,7 @@ test('confirmed detected-WAN updates recheck the interface inside the existing d
   assert.equal(
     f.reads.filter((command: string) => command === 'display ip interface brief | include /')
       .length,
-    2
+    5
   );
   assert.equal(f.mutations.length, 1);
 });
@@ -1130,13 +1150,54 @@ test('a run that started before an outside rule write does not re-mark the IP as
   await f.service.stop();
 });
 
-test('a detected IP that the firewall does not hold on any interface is never written', async () => {
+test('a detected IP that is not the firewall default-route WAN is never written', async () => {
   const f = fixture({ wanIP: '9.9.9.9' });
   await f.service.start(f.config);
   await f.drain();
   assert.equal(f.mutations.length, 0);
-  assert.ok(f.reads.includes('display ip interface brief | include /'));
+  assert.ok(f.reads.includes(FIREWALL_DEFAULT_ROUTE_COMMAND));
   await f.service.stop();
+});
+
+test('an IP on a non-default public interface is never treated as the WAN target', async () => {
+  const f = fixture({ wanIP: '9.9.9.9', secondaryIP: '2.2.2.2' });
+  await f.service.start(f.config);
+  await f.drain();
+  assert.equal(f.mutations.length, 0);
+  assert.ok(f.logs.some((log) => /WAN公网IP.*不一致/.test(log.message)));
+  await f.service.stop();
+});
+
+test('multi-device WAN preflight fails before any device write', async () => {
+  const f = fixture({ extraDevice: true, extraDeviceWanIP: '9.9.9.9' });
+  f.service.updateConfig({
+    ...f.config,
+    selectedDevices: ['device', 'extra-device'],
+    managedRuleScope: 'all',
+    managedRuleIds: [],
+  });
+  const result = await f.service.manualUpdate();
+  assert.equal(result.success, false);
+  assert.match(result.error, /WAN公网IP.*不一致/);
+  assert.equal(f.mutations.length, 0);
+  assert.equal(f.databaseWrites.length, 0);
+});
+
+test('a device update failure stops the remaining devices from writing', async () => {
+  const f = fixture({ extraDevice: true });
+  f.service.updateConfig({
+    ...f.config,
+    selectedDevices: ['device', 'extra-device'],
+    managedRuleScope: 'all',
+    managedRuleIds: [],
+  });
+  f.setBatchHook(async () => {
+    if (f.mutations.length === 1) f.setBatchFails(true);
+  });
+  const result = await f.service.manualUpdate();
+  assert.equal(result.success, false);
+  assert.equal(result.failedCount, 1);
+  assert.equal(f.mutations.length, 1);
 });
 
 test('a persistent interface mismatch stops retries with the cause in the alert', async () => {
@@ -1146,7 +1207,7 @@ test('a persistent interface mismatch stops retries with the cause in the alert'
   await f.advance(60 * 60000);
   assert.equal(f.mutations.length, 0);
   assert.equal(f.service.getStatus().needsAttention, true);
-  assert.ok(f.logs.some((log) => log.level === 'error' && /不在设备/.test(log.message)));
+  assert.ok(f.logs.some((log) => log.level === 'error' && /WAN公网IP.*不一致/.test(log.message)));
   await f.service.stop();
 });
 
